@@ -442,6 +442,60 @@ export async function tailLines(file: string, bytes = 4 * 1024 * 1024): Promise<
   }
 }
 
+/** Per transcript: how far it was read and the lines that matter for scheduling. */
+const scheduleScans = new Map<string, { size: number; offset: number; lines: string[] }>()
+const SCHEDULE_MAX_LINE = 256 * 1024
+const SCHEDULE_MAX_LINES = 5000
+
+/** Every line of a Claude transcript that can say something about a loop or a cron job
+ *  (ScheduleWakeup, CronCreate, CronDelete and their results), from the start of the file. A
+ *  loop runs for days: its CronCreate sits far behind any tail window, and without it the card
+ *  never learns when the session wakes up again. Read incrementally, so after the first read only
+ *  what was appended since is scanned. */
+export async function scheduleLines(file: string): Promise<string[]> {
+  let fh
+  try {
+    fh = await open(file, 'r')
+  } catch {
+    return []
+  }
+  try {
+    const { size } = await fh.stat()
+    let scan = scheduleScans.get(file)
+    // a file that shrank was rewritten: start over
+    if (!scan || size < scan.size) scan = { size: 0, offset: 0, lines: [] }
+    const decoder = new TextDecoder()
+    const CHUNK = 4 * 1024 * 1024
+    let carry = new Uint8Array(0)
+    let pos = scan.offset
+    while (pos < size) {
+      const len = Math.min(CHUNK, size - pos)
+      const buf = new Uint8Array(carry.length + len)
+      buf.set(carry)
+      await fh.read(buf.subarray(carry.length), 0, len, pos)
+      pos += len
+      // only whole lines: the last, unfinished one waits for the next read
+      const cut = buf.lastIndexOf(10)
+      const done = cut === -1 ? 0 : cut + 1
+      carry = buf.slice(done)
+      if (done === 0) continue
+      for (const raw of decoder.decode(buf.subarray(0, done)).split('\n')) {
+        if (raw.length > SCHEDULE_MAX_LINE || !(raw.includes('ScheduleWakeup') || raw.includes('Cron') || raw.includes('nextFireAt'))) continue
+        // the request copies Claude logs hold the same tool calls again
+        if (raw.startsWith('{"type":"api-request') || raw.startsWith('{"type":"tools-used"')) continue
+        scan.lines.push(raw)
+      }
+    }
+    if (scan.lines.length > SCHEDULE_MAX_LINES) scan.lines.splice(0, scan.lines.length - SCHEDULE_MAX_LINES)
+    scan.offset = pos - carry.length
+    scan.size = size
+    scheduleScans.set(file, scan)
+    return scan.lines
+  } finally {
+    await fh.close()
+  }
+}
+
 /** A tab title worth showing, or undefined: drops the spinner glyphs Claude puts in front, and
  *  generic names (the agent's, the workspace's, a shell or executable path). */
 export function tabTitle(raw: string | null | undefined, generic: (string | null | undefined)[] = []): string | undefined {
@@ -799,7 +853,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!path) return null
     const dir = await sessionDirFor(claudeProjectDir(path), t.sessionId, !t.terminalId)
     if (!dir) return null
-    return nextWake(await tailLines(dir + '.jsonl'))
+    return nextWake(await scheduleLines(dir + '.jsonl'))
   }
 
   /** Nothing was written to the transcript for `ms`. */
@@ -1369,7 +1423,30 @@ export default function activate(orca: OrcaWorkerApi): void {
     return changed
   }
 
+  /** A Claude terminal can start another conversation (a resumed or cleared session, a restarted
+   *  `claude`) while the card stays on the same terminal. Follow it: the card reads the
+   *  transcript of the conversation that runs now, not of the one it saw first. True if it moved. */
+  async function followSession(t: Task, ids?: { terminalId?: string | null; sessionId?: string | null }): Promise<boolean> {
+    const sid = ids?.sessionId
+    if (!sid || !t.sessionId || sid === t.sessionId) return false
+    if (t.agent !== 'claude' || t.bot || !t.terminalId || ids.terminalId !== t.terminalId) return false
+    // only a conversation that has a transcript in this workspace (Orca's own ids have none)
+    const path = t.workspaceId ? (await workspaces()).get(t.workspaceId)?.path : undefined
+    if (!path || !(await sessionDirFor(claudeProjectDir(path), sid, false))) return false
+    t.sessionId = sid
+    t.orcaSessionId = await orcaIdFor(sid)
+    t.subagents = undefined
+    t.activity = undefined
+    deepRead.delete(t.id)
+    return true
+  }
+
   async function applyAgentState(t: Task, state: AgentState, ids?: { terminalId?: string | null; sessionId?: string | null }, at?: number): Promise<boolean> {
+    const followed = await followSession(t, ids)
+    return (await applyState(t, state, ids, at)) || followed
+  }
+
+  async function applyState(t: Task, state: AgentState, ids?: { terminalId?: string | null; sessionId?: string | null }, at?: number): Promise<boolean> {
     if (ids?.terminalId && !t.terminalId && !t.bot) t.terminalId = ids.terminalId
     if (ids?.sessionId && !t.sessionId) t.sessionId = ids.sessionId
     let col = columnFor(state)

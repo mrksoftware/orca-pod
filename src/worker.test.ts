@@ -1,7 +1,7 @@
 // Runs src/worker.ts's activate(orca) over a mock Orca host.
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
-import { claudeProjectDir, cleanLines, columnFor, describeTool, detectLimit, nextCron, nextWake, parseReset, turnEnded, readActivity, readSubagents, sessionDirFor, setOrcaRunner, slug, tabTitle } from './worker'
+import { claudeProjectDir, cleanLines, columnFor, describeTool, detectLimit, nextCron, nextWake, parseReset, scheduleLines, tailLines, turnEnded, readActivity, readSubagents, sessionDirFor, setOrcaRunner, slug, tabTitle } from './worker'
 
 // launches run in the background (void launch): give them time to finish, also on a busy machine
 const settle = () => new Promise((r) => setTimeout(r, 150))
@@ -187,6 +187,94 @@ test('finds the next wake-up of a looping or scheduled session', () => {
   assert.equal(nextWake(shiftedJob, Date.parse('2026-11-25T10:13:30Z'))?.at, Date.parse('2026-11-25T10:43:20Z'))
   // a one-shot whose time has passed has fired
   assert.equal(nextWake([created], Date.parse('2026-11-25T14:00:00Z')), null)
+})
+
+test('scheduleLines finds a cron job created far behind the tail window, and follows appends', async () => {
+  const { mkdtemp, writeFile, appendFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'pod-sched-'))
+  try {
+    const file = join(dir, 's.jsonl')
+    const now = Date.now()
+    const L = (o: unknown) => JSON.stringify(o) + '\n'
+    const created =
+      L({ timestamp: new Date(now - 6 * 3600_000).toISOString(), message: { content: [{ type: 'tool_use', id: 'tu1', name: 'CronCreate', input: { cron: '*/30 * * * *', recurring: true } }] } }) +
+      L({ timestamp: new Date(now - 6 * 3600_000).toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'ok' }] }, toolUseResult: { id: 'job1', humanSchedule: 'Every 30 minutes', recurring: true, nextFireAt: now - 6 * 3600_000 + 13 * 60_000 } })
+    // a long loop: far more than the 4 MB tail window of ordinary conversation after the CronCreate
+    const filler = L({ type: 'user', message: { content: 'x'.repeat(100_000) } }).repeat(50)
+    // the request copies Claude logs repeat the tool call: not needed, not kept
+    const copy = L({ type: 'api-request-blob', body: 'CronCreate' + 'y'.repeat(1000) })
+    await writeFile(file, created + filler + copy)
+    assert.equal(nextWake(await tailLines(file), now), null)
+    const lines = await scheduleLines(file)
+    assert.equal(lines.length, 2)
+    const w = nextWake(lines, now)
+    assert.equal(w?.kind, 'cron')
+    assert.ok(w && w.at > now && w.at <= now + 30 * 60_000)
+    // only what was appended is scanned next time: the job is deleted
+    await appendFile(file, L({ timestamp: new Date(now).toISOString(), message: { content: [{ type: 'tool_use', name: 'CronDelete', input: { id: 'job1' } }] } }))
+    assert.equal(nextWake(await scheduleLines(file), now), null)
+    // a line cut off by a write in progress is read once it is complete
+    await appendFile(file, '{"timestamp":"' + new Date(now).toISOString() + '","message":{"content":[{"type":"tool_use","name":"ScheduleWakeup",')
+    assert.equal(nextWake(await scheduleLines(file), now), null)
+    await appendFile(file, '"input":{"delaySeconds":600}}]}}\n')
+    assert.equal(nextWake(await scheduleLines(file), now)?.kind, 'loop')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a loop card follows its terminal into a new conversation, and sleeps in Queued with its next run', async () => {
+  const { mkdtemp, mkdir, writeFile, rm, utimes } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const ws = await mkdtemp(join(tmpdir(), 'pod-follow-'))
+  const proj = claudeProjectDir(ws)
+  await mkdir(proj, { recursive: true })
+  try {
+    const now = Date.now()
+    const L = (o: unknown) => JSON.stringify(o) + '\n'
+    const iso = (t: number) => new Date(t).toISOString()
+    // the first conversation of the terminal stopped long ago with a message nobody answered
+    await writeFile(join(proj, 'convOld.jsonl'), L({ type: 'system', subtype: 'turn_duration' }) + L({ type: 'user', message: { content: [{ type: 'text', text: 'hi' }] } }))
+    // the loop now runs in a new conversation: its cron job, a lot of work after it, a finished turn
+    const body =
+      L({ timestamp: iso(now - 6 * 3600_000), message: { content: [{ type: 'tool_use', id: 'tu1', name: 'CronCreate', input: { cron: '*/30 * * * *', recurring: true } }] } }) +
+      L({ timestamp: iso(now - 6 * 3600_000), message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'ok' }] }, toolUseResult: { id: 'job1', humanSchedule: 'Every 30 minutes', recurring: true, nextFireAt: now - 6 * 3600_000 + 13 * 60_000 } }) +
+      L({ type: 'user', message: { content: 'x'.repeat(100_000) } }).repeat(50) +
+      L({ type: 'assistant', message: { content: [{ type: 'text', text: 'Nothing new.' }] } }) +
+      L({ type: 'system', subtype: 'turn_duration' })
+    await writeFile(join(proj, 'convNew.jsonl'), body)
+    const quiet = new Date(now - 120_000)
+    await utimes(join(proj, 'convNew.jsonl'), quiet, quiet)
+
+    const stuck = { id: 'tL', source: 'orca', place: 'git', title: 'Loop', agent: 'claude', projectId: 'p1', projectName: 'api', workspaceId: 'wsL', terminalId: 'termL', sessionId: 'convOld', state: 'running', since: now - 3600_000, createdAt: now - 7200_000, timeline: [{ s: 'running', at: now - 3600_000 }] }
+    const h = mockHost({
+      settings: { maxParallel: 0 },
+      storage: { tasks: [stuck] },
+      results: {
+        'statusBar.update': { ok: true },
+        'project.list': { projects: [], truncated: false },
+        'workspace.list': { workspaces: [{ id: 'wsL', kind: 'worktree', name: 'dev', project: 'api', projectId: 'p1', path: ws, branch: 'dev', hostId: 'local', status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: now } }], truncated: false },
+        // Orca still says working, now for the new conversation
+        'agents.list': { agents: [{ terminalId: 'termL', title: 'Loop', agent: 'claude', state: 'working', stateStartedAt: now - 3000_000, sessionId: 'convNew' }] },
+        'terminal.list': { terminals: [] },
+      },
+    })
+    const w = await mountWorker(main, { host: h })
+    await settle()
+    const s = await w.request('pod.refresh')
+    const t = s.tasks[0]
+    assert.equal(t.sessionId, 'convNew')
+    assert.equal(t.state, 'queued')
+    assert.equal(t.wakeKind, 'cron')
+    assert.ok(t.wakeAt && t.wakeAt > now && t.wakeAt <= now + 31 * 60_000)
+    await w.deactivate()
+  } finally {
+    await rm(ws, { recursive: true, force: true })
+    await rm(proj, { recursive: true, force: true })
+  }
 })
 
 test('parseReset: the next time of day a limit message names', () => {
