@@ -3,7 +3,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 import { findStart, looksLikeToken, type TgUpdate } from './telegram'
 import { parseMenu } from './menu'
-import { claudeProjectDir, cleanLines, columnFor, describeTool, detectLimit, nextCron, nextWake, parseReset, scheduleLines, tailLines, turnEnded, readActivity, readSubagents, sessionDirFor, setOrcaRunner, setTelegramApi, slug, tabTitle } from './worker'
+import { claudeProjectDir, cleanLines, lastAssistantText, pendingBackground, columnFor, describeTool, detectLimit, nextCron, nextWake, parseReset, scheduleLines, tailLines, turnEnded, readActivity, readSubagents, sessionDirFor, setOrcaRunner, setTelegramApi, slug, tabTitle } from './worker'
 
 // launches run in the background (void launch): give them time to finish, also on a busy machine
 const settle = () => new Promise((r) => setTimeout(r, 150))
@@ -281,6 +281,172 @@ test('a loop card follows its terminal into a new conversation, and sleeps in Qu
   }
 })
 
+test('a card Orca still calls working goes to Done once its turn is over and nothing is scheduled', async () => {
+  const { mkdtemp, mkdir, writeFile, rm, utimes } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const ws = await mkdtemp(join(tmpdir(), 'pod-stale-'))
+  const proj = claudeProjectDir(ws)
+  await mkdir(proj, { recursive: true })
+  try {
+    const now = Date.now()
+    const L = (o: unknown) => JSON.stringify(o) + '\n'
+    // the last answer came days ago; the session sits at its prompt with no loop or cron job
+    await writeFile(
+      join(proj, 'conv1.jsonl'),
+      L({ type: 'user', message: { content: 'ma non dovrei far scrivere anche il logo?' } }) +
+        L({ type: 'assistant', message: { content: [{ type: 'text', text: 'Ti consiglio di no.' }] } }) +
+        L({ type: 'system', subtype: 'stop_hook_summary' }) +
+        L({ type: 'system', subtype: 'turn_duration' }) +
+        L({ type: 'artifact-autoreact-ledger', v: 1 }),
+    )
+    const quiet = new Date(now - 120_000)
+    await utimes(join(proj, 'conv1.jsonl'), quiet, quiet)
+
+    const since = now - 7 * 86400_000
+    const stuck = { id: 'tS', source: 'orca', place: 'git', title: 'Video prompt', agent: 'claude', projectId: 'p1', projectName: 'api', workspaceId: 'wsS', terminalId: 'termS', sessionId: 'conv1', state: 'running', since, createdAt: since, timeline: [{ s: 'running', at: since }], activity: 'Writing the answer' }
+    const h = mockHost({
+      settings: { maxParallel: 0 },
+      storage: { tasks: [stuck] },
+      results: {
+        'statusBar.update': { ok: true },
+        'project.list': { projects: [], truncated: false },
+        'workspace.list': { workspaces: [{ id: 'wsS', kind: 'worktree', name: 'dev', project: 'api', projectId: 'p1', path: ws, branch: 'dev', hostId: 'local', status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: now } }], truncated: false },
+        // Orca never saw the turn end: it still reports the working state it started a week ago
+        'agents.list': { agents: [{ terminalId: 'termS', title: 'Video prompt', agent: 'claude', state: 'working', stateStartedAt: since, sessionId: 'conv1' }] },
+        'terminal.list': { terminals: [] },
+        'terminal.read': { lines: [], truncated: false },
+      },
+    })
+    const w = await mountWorker(main, { host: h })
+    await settle()
+    // a command still running in the background: the session wakes up when it ends, so it works
+    const bg = L({ type: 'user', timestamp: new Date(now - 60_000).toISOString(), message: { content: [{ type: 'tool_result', content: 'Command running in background with ID: bx1' }] }, toolUseResult: { backgroundTaskId: 'bx1' } })
+    const file = join(proj, 'conv1.jsonl')
+    const { readFile } = await import('node:fs/promises')
+    const body = await readFile(file, 'utf8')
+    await writeFile(file, bg + body)
+    await utimes(file, quiet, quiet)
+    let t = (await w.request('pod.refresh')).tasks[0]
+    assert.equal(t.state, 'running')
+    // it reported finished: the turn is over and nothing waits, so it is done
+    await writeFile(file, bg + body + L({ type: 'user', message: { content: '<task-notification>\n<task-id>bx1</task-id>\n<status>completed</status>\n</task-notification>' } }) + L({ type: 'assistant', message: { content: [{ type: 'text', text: 'Fatto.' }] } }) + L({ type: 'system', subtype: 'turn_duration' }))
+    await utimes(file, quiet, quiet)
+    t = (await w.request('pod.refresh')).tasks[0]
+    assert.equal(t.state, 'done')
+    assert.equal(t.activity, undefined)
+    // the same stale report does not pull it back to Running
+    t = (await w.request('pod.refresh')).tasks[0]
+    assert.equal(t.state, 'done')
+    // a background sub-agent that works again after the card went Done: it runs again, even when
+    // Orca has no news (its state stayed working)
+    const subs = join(proj, 'conv1', 'subagents')
+    await mkdir(subs, { recursive: true })
+    await writeFile(join(subs, 'agent-x.jsonl'), L({ type: 'assistant', message: { content: [{ type: 'text', text: 'Lancio i test' }] } }))
+    await writeFile(join(subs, 'agent-x.meta.json'), JSON.stringify({ description: 'Build the migration', agentType: 'general-purpose' }))
+    t = (await w.request('pod.refresh')).tasks[0]
+    assert.equal(t.state, 'running')
+    // the sub-agent finished and the turn is over: done again
+    await writeFile(join(subs, 'agent-x.meta.json'), JSON.stringify({ description: 'Build the migration', agentType: 'general-purpose', finished: true }))
+    t = (await w.request('pod.refresh')).tasks[0]
+    assert.equal(t.state, 'done')
+    // Orca reports working because of the session's sub-agents while its main agent stays done
+    // since before the card went Done: the report is new, so the card runs again
+    await w.emit('agent.status.changed', { workspaceId: 'wsS', paneKey: 'a:b', terminalId: 'termS', state: 'working', receivedAt: Date.now() + 1000, mainAgent: { state: 'done', stateStartedAt: now - 120_000 } })
+    t = (await w.request('pod.state')).tasks[0]
+    assert.equal(t.state, 'running')
+    await w.deactivate()
+  } finally {
+    await rm(ws, { recursive: true, force: true })
+    await rm(proj, { recursive: true, force: true })
+  }
+})
+
+test('a card stuck in Waiting after a refused permission goes to Done, with its last reply', async () => {
+  const { mkdtemp, mkdir, writeFile, rm, utimes } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const ws = await mkdtemp(join(tmpdir(), 'pod-waitstale-'))
+  // the terminal cd'd into another folder: its transcript is not under the workspace's project dir
+  const elsewhere = await mkdtemp(join(tmpdir(), 'pod-waitstale-cd-'))
+  const proj = claudeProjectDir(elsewhere)
+  await mkdir(proj, { recursive: true })
+  try {
+    const now = Date.now()
+    const L = (o: unknown) => JSON.stringify(o) + '\n'
+    await writeFile(
+      join(proj, 'convW.jsonl'),
+      L({ type: 'assistant', message: { content: [{ type: 'text', text: 'Riga scritta nel log.' }] } }) +
+        L({ type: 'system', subtype: 'turn_duration' }) +
+        L({ type: 'user', message: { content: 'chiama il tool con text Z' } }) +
+        L({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'mcp__spike__spike_write', input: {} }] } }) +
+        L({ type: 'user', message: { content: [{ type: 'tool_result', content: "The user doesn't want to proceed" }] } }) +
+        L({ type: 'user', message: { content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] } }),
+    )
+    const quiet = new Date(now - 120_000)
+    await utimes(join(proj, 'convW.jsonl'), quiet, quiet)
+    const since = now - 9 * 86400_000
+    const stuck = { id: 'tW', source: 'orca', place: 'git', title: 'spike', agent: 'claude', projectId: 'p1', projectName: 'api', workspaceId: 'wsW', terminalId: 'termW', sessionId: 'convW', state: 'waiting', since, createdAt: since, timeline: [{ s: 'waiting', at: since }], question: 'reloaded (3 hooks: command.run) · ✔ Update installed', last: '✔ Update installed' }
+    const h = mockHost({
+      settings: { maxParallel: 0 },
+      storage: { tasks: [stuck] },
+      results: {
+        'statusBar.update': { ok: true },
+        'project.list': { projects: [], truncated: false },
+        'workspace.list': { workspaces: [{ id: 'wsW', kind: 'worktree', name: 'dev', project: 'api', projectId: 'p1', path: ws, branch: 'dev', hostId: 'local', status: { state: 'permission', unread: false, terminalCount: 1, lastActivityAt: now } }], truncated: false },
+        'agents.list': { agents: [{ terminalId: 'termW', title: 'spike', agent: 'claude', state: 'blocked', stateStartedAt: since, sessionId: 'convW' }] },
+        'terminal.list': { terminals: [] },
+        'terminal.read': { lines: ['✔ Update installed /restart to apply'], truncated: false },
+      },
+    })
+    const w = await mountWorker(main, { host: h })
+    await settle()
+    let t = (await w.request('pod.refresh')).tasks[0]
+    assert.equal(t.state, 'done')
+    assert.equal(t.question, undefined)
+    assert.equal(t.last, 'Riga scritta nel log.')
+    t = (await w.request('pod.refresh')).tasks[0]
+    assert.equal(t.state, 'done')
+    await w.deactivate()
+  } finally {
+    await rm(ws, { recursive: true, force: true })
+    await rm(elsewhere, { recursive: true, force: true })
+    await rm(proj, { recursive: true, force: true })
+  }
+})
+
+test("opening a card says which terminal it went to: its tab and place among the workspace's terminals", async () => {
+  const now = Date.now()
+  const card = (id: string, terminalId: string) => ({ id, source: 'orca', place: 'git', title: 'T ' + id, agent: 'claude', projectId: 'p1', projectName: 'api', workspaceId: 'wsJ', terminalId, state: 'done', since: now, createdAt: now, timeline: [{ s: 'done', at: now }], last: 'ok' })
+  let focusOk = true
+  const h = mockHost({
+    settings: { maxParallel: 0 },
+    storage: { tasks: [card('a', 'term2'), card('b', 'termGone')] },
+    results: {
+      'statusBar.update': { ok: true },
+      'project.list': { projects: [], truncated: false },
+      'workspace.list': { workspaces: [], truncated: false },
+      'agents.list': { agents: [] },
+      'terminal.list': { terminals: [{ id: 'term1', title: 'zsh' }, { id: 'term2', title: 'Prompt video home page' }, { id: 'term3', title: 'npm run dev' }], truncated: false },
+      'terminal.focus': () => ({ focused: focusOk }),
+      'workspace.open': { opened: true },
+    },
+  })
+  const w = await mountWorker(main, { host: h })
+  await settle()
+  assert.deepEqual(await w.request('pod.open', { id: 'a' }), { focused: true, via: 'terminal', tab: 'Prompt video home page', index: 2, count: 3 })
+  // the terminal is gone: Pod shows its workspace instead, and says so
+  focusOk = false
+  assert.deepEqual(await w.request('pod.open', { id: 'b' }), { focused: true, via: 'workspace' })
+  await w.deactivate()
+})
+
+test('clickOpensDetail reaches the panel with the state', async () => {
+  const w = await mountWorker(main, { host: mockHost({ settings: { clickOpensDetail: true }, results: { 'statusBar.update': { ok: true }, 'project.list': { projects: [], truncated: false }, 'workspace.list': { workspaces: [], truncated: false } } }) })
+  assert.equal((await w.request('pod.state')).clickOpensDetail, true)
+  await w.deactivate()
+})
+
 test('parseReset: the next time of day a limit message names', () => {
   const now = new Date(2026, 10, 26, 16, 40).getTime()
   assert.equal(parseReset('7pm (Europe/Rome)', now), new Date(2026, 10, 26, 19, 0).getTime())
@@ -298,6 +464,51 @@ test('turnEnded: the last turn is over once turn_duration follows the last messa
   assert.equal(turnEnded([msg, end, noise]), true)
   assert.equal(turnEnded([end, msg, noise]), false)
   assert.equal(turnEnded([]), false)
+  // a refused permission ends in an interruption: Claude writes no turn_duration, but the turn is over
+  const ask = j({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'mcp__spike__spike_write', input: {} }] } })
+  const no = j({ type: 'user', message: { content: [{ type: 'tool_result', content: "The user doesn't want to proceed" }] } })
+  const stop = j({ type: 'user', message: { content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] } })
+  assert.equal(turnEnded([ask, no, stop, j({ type: 'system', subtype: 'away_summary' })]), true)
+  assert.equal(turnEnded([ask, no]), false)
+})
+
+test('pendingBackground: background commands launched and not yet reported finished', () => {
+  const now = Date.now()
+  const iso = (t: number) => new Date(t).toISOString()
+  const j = (o: unknown) => JSON.stringify(o)
+  const launch = (id: string, at: number) => j({ type: 'user', timestamp: iso(at), message: { content: [{ type: 'tool_result', content: 'Command running in background with ID: ' + id }] }, toolUseResult: { backgroundTaskId: id } })
+  const note = (id: string, status: string) => j({ type: 'user', message: { content: '<task-notification>\n<task-id>' + id + '</task-id>\n<status>' + status + '</status>\n</task-notification>' } })
+  const kill = (id: string) => j({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'TaskStop', input: { task_id: id } }] } })
+  assert.deepEqual(pendingBackground([launch('b1', now - 60_000), launch('b2', now - 60_000), note('b1', 'completed')], now), ['b2'])
+  assert.deepEqual(pendingBackground([launch('b3', now - 60_000), kill('b3')], now), [])
+  assert.deepEqual(pendingBackground([launch('b4', now - 60_000), note('b4', 'failed')], now), [])
+  // a launch from long ago with no news is a task that died with its terminal
+  assert.deepEqual(pendingBackground([launch('b5', now - 13 * 3600_000)], now), [])
+})
+
+test("lastAssistantText: the session's last reply, from its transcript", () => {
+  const j = (o: unknown) => JSON.stringify(o)
+  const said = (text: string, side = false) => j({ type: 'assistant', isSidechain: side, message: { content: [{ type: 'text', text }] } })
+  assert.equal(lastAssistantText([said('first'), said('`spike_write` chiamato.'), j({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'x' }] } }), said('sub', true)]), '`spike_write` chiamato.')
+  assert.equal(lastAssistantText([j({ type: 'user', message: { content: 'hi' } })]), null)
+})
+
+test('sessionDirFor finds a conversation whose terminal moved to another folder', async () => {
+  const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const base = await mkdtemp(join(tmpdir(), 'pod-projects-'))
+  try {
+    const home = claudeProjectDir('/work/brain', base)
+    const moved = claudeProjectDir('/work/spikes/planner', base)
+    await mkdir(home, { recursive: true })
+    await mkdir(moved, { recursive: true })
+    await writeFile(join(moved, 'conv9.jsonl'), '{}\n')
+    assert.equal(await sessionDirFor(home, 'conv9', false), join(moved, 'conv9'))
+    assert.equal(await sessionDirFor(home, 'nowhere', false), null)
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
 })
 
 test("Orca automations wait in Queued for their next run; they are never launched by Pod", async () => {
@@ -337,6 +548,7 @@ test('keeps tab titles worth showing', () => {
 test('cleans TUI chrome from terminal lines', () => {
   assert.deepEqual(cleanLines(['╭──╮', '│ > │', 'Leggo src/a.ts', '? for shortcuts', '  ']), ['Leggo src/a.ts'])
   assert.deepEqual(cleanLines(['Fatto, test verdi', 'Notes | Opus 5.5 medium (alt+p, ←/→ effort) | ctx:33%']), ['Fatto, test verdi'])
+  assert.deepEqual(cleanLines(['Ti consiglio di no.', '⏵⏵ auto mode on · ⧉ index', '⏸ plan mode on (shift+tab to cycle)']), ['Ti consiglio di no.'])
 })
 
 test('queues past maxParallel and launches in a fresh worktree', async () => {

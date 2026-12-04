@@ -94,6 +94,18 @@ export type PodState = {
   hiddenLanes: string[]
   /** Agents installed on this machine that the composer offers, or null when Orca did not say. */
   agents: string[] | null
+  /** A plain click on a card opens Pod's detail (Ctrl/Cmd+Click goes to Orca), not the other way round. */
+  clickOpensDetail: boolean
+}
+
+/** Where opening a card went: the agent's terminal (with its tab title and place among the
+ *  workspace's terminals, when Orca lists it) or, failing that, its workspace. */
+export type OpenResult = {
+  focused: boolean
+  via?: 'terminal' | 'workspace'
+  tab?: string
+  index?: number
+  count?: number
 }
 
 declare module 'orca' {
@@ -106,7 +118,7 @@ declare module 'orca' {
      *  if that choice is still the one on screen. */
     'pod.answer': { input: { id: string; option?: number; text?: string; sig?: string }; output: { said: string; state: PodState } }
     'pod.retry': { input: { id: string }; output: PodState }
-    'pod.open': { input: { id: string }; output: { focused: boolean } }
+    'pod.open': { input: { id: string }; output: OpenResult }
     'pod.log': { input: { id: string; lines?: number }; output: { lines: string[] } }
     'pod.remove': { input: { id: string }; output: PodState }
     'pod.setLanguage': { input: { language: string }; output: PodState }

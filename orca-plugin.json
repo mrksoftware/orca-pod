@@ -103,6 +103,13 @@
         "default": true
       },
       {
+        "key": "clickOpensDetail",
+        "title": "Click opens the detail",
+        "description": "A plain click on a card opens Pod's detail, with the agent's live terminal; Ctrl/Cmd+Click opens the agent in Orca. Off: the other way round.",
+        "type": "boolean",
+        "default": false
+      },
+      {
         "key": "doneVisible",
         "title": "Done tasks shown",
         "description": "How many done tasks stay on the board.",

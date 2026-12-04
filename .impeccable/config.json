@@ -1,0 +1,47 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "geist",
+        "createdAt": "2026-12-03T23:32:35.517Z",
+        "reason": "Intentional, pre-existing: Pod bundles Geist in src/fonts and credits it in README"
+      },
+      {
+        "rule": "overused-font",
+        "value": "geist mono",
+        "createdAt": "2026-12-03T23:32:35.534Z",
+        "reason": "Intentional, pre-existing: Pod bundles Geist Mono in src/fonts and credits it in README"
+      },
+      {
+        "rule": "pulsing-dot",
+        "value": "*",
+        "files": [
+          "src/panel.html"
+        ],
+        "createdAt": "2026-12-04T00:58:53.253Z",
+        "reason": "User chose to keep Pod's live animations (2026-12-04); dots track live running/waiting state"
+      },
+      {
+        "rule": "marquee",
+        "value": "*",
+        "files": [
+          "src/panel.html"
+        ],
+        "createdAt": "2026-12-04T00:58:53.279Z",
+        "reason": "Running-card shimmer and pipe tokens are Pod's sanctioned motion, kept by the user"
+      },
+      {
+        "rule": "dark-glow",
+        "value": "*",
+        "files": [
+          "src/panel.html"
+        ],
+        "createdAt": "2026-12-04T18:01:24.589Z",
+        "reason": "Running/waiting card glow and agent ring are Pod's sanctioned skin: the user asked to keep these animations"
+      }
+    ]
+  }
+}

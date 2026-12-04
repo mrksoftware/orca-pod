@@ -23,6 +23,8 @@ const S = {
   tasks: [],
   targets: [],
   maxParallel: 0,
+  clickOpensDetail: false,
+  jump: null,
   hiddenLanes: [],
   tabs: [],
   active: null,
@@ -44,6 +46,13 @@ function fmtElapsed(ms) {
   if (s < 3600) return Math.floor(s / 60) + 'm ' + pad(s % 60) + 's'
   if (s < 86400) return Math.floor(s / 3600) + 'h ' + pad(Math.floor((s % 3600) / 60)) + 'm'
   return Math.floor(s / 86400) + T('unit.day')
+}
+/** How long ago, coarse: "now", "12m", "3h", "7d". For done cards, next to the title. */
+function fmtAgo(at) {
+  const m = Math.floor(Math.max(0, Date.now() - at) / 60000)
+  if (m < 1) return T('ago.now')
+  const v = m < 60 ? m + 'm' : m < 1440 ? Math.floor(m / 60) + 'h' : Math.floor(m / 1440) + T('unit.day')
+  return T('ago.t', { t: v })
 }
 const fmtClock = (t) => { const d = new Date(t); return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) }
 
@@ -107,6 +116,13 @@ const LOGO_PATH = {
 }
 const logo = (agent, cls = '') => '<svg class="logo logo--' + agent + (cls ? ' ' + cls : '') + '" viewBox="0 0 24 24" aria-hidden="true"><path d="' + LOGO_PATH[agent] + '"></path></svg>'
 
+/** Language flags, drawn (emoji flags do not show on Windows). */
+const FLAG = {
+  en: '<svg class="flag" viewBox="0 0 60 40" aria-hidden="true"><rect width="60" height="40" fill="#012169"></rect><path d="M0 0l60 40M60 0L0 40" stroke="#fff" stroke-width="8"></path><path d="M0 0l60 40M60 0L0 40" stroke="#c8102e" stroke-width="3"></path><path d="M30 0v40M0 20h60" stroke="#fff" stroke-width="12"></path><path d="M30 0v40M0 20h60" stroke="#c8102e" stroke-width="7"></path></svg>',
+  it: '<svg class="flag" viewBox="0 0 3 2" aria-hidden="true"><rect width="1" height="2" fill="#009246"></rect><rect x="1" width="1" height="2" fill="#fff"></rect><rect x="2" width="1" height="2" fill="#ce2b37"></rect></svg>',
+  es: '<svg class="flag" viewBox="0 0 3 2" aria-hidden="true"><rect width="3" height="2" fill="#aa151b"></rect><rect y=".5" width="3" height="1" fill="#f1bf00"></rect></svg>',
+}
+
 const IC = {
   claude: logo('claude'),
   codex: logo('codex'),
@@ -140,9 +156,10 @@ function cardSig(t) {
 const placeOf = (t) => t.place || (t.bot ? 'bot' : t.branch ? 'git' : 'folder')
 /** How the agent runs: a bot's chat, a chat session, or a CLI in a terminal (unknown while queued). */
 const modeOf = (t) => (t.bot ? 'bot' : t.terminalId ? 'cli' : t.sessionId ? 'chat' : null)
-/** One colour per project, folder or bot, stable by name. Hues skip lime, amber and red, which
- *  mean running, waiting and error. */
-const PLACE_HUES = [190, 215, 250, 275, 300, 325, 170, 30]
+/** One colour per project, folder or bot, stable by name. OKLCH hues (panel.css sets lightness and
+ *  chroma): they skip lime, amber and red, which mean running, waiting and error, and the orange of
+ *  Claude's logo. */
+const PLACE_HUES = [160, 185, 210, 235, 260, 285, 310, 335, 355]
 function placeHue(name) {
   let h = 0
   for (const ch of String(name || '')) h = (h * 31 + ch.codePointAt(0)) >>> 0
@@ -187,7 +204,7 @@ function subsLine(t) {
 /** For a bot's worker: which bot started it, in that bot's colour. */
 function ownerChip(t) {
   if (!t.byBot) return ''
-  return '<span class="place place--owner" style="--pc: hsl(' + placeHue(t.byBot) + ' var(--pc-s) var(--pc-l))" title="' + esc(T('owner.title', { bot: t.byBot })) + '">' + IC.bot + '<b>BOT</b><span>' + esc(t.byBot) + '</span></span>'
+  return '<span class="place place--owner" style="--ph: ' + placeHue(t.byBot) + '" title="' + esc(T('owner.title', { bot: t.byBot })) + '">' + IC.bot + '<b>BOT</b><span>' + esc(t.byBot) + '</span></span>'
 }
 function modeIcon(t) {
   const m = modeOf(t)
@@ -216,14 +233,19 @@ function cardInner(t) {
       ? '<button class="c-clear" data-clear title="' + esc(T('card.clear')) + '" aria-label="' + esc(T('card.clearAria', { title: t.title })) + '">' + IC.x + '</button>'
       : ''
   const branch = t.branch ? '<span class="c-branch">' + IC.branch + '<b>' + esc(t.branch) + '</b></span>' : ''
+  // Running and waiting: what it is doing now, or what it asks you, right under the title.
+  const lastFirst = t.state === 'running' || t.state === 'waiting'
+  const last = '<span class="c-last" data-el="last"></span>'
+  const ago = t.state === 'done' ? '<span class="c-ago" data-el="ago"></span>' : ''
   return (
-    '<span class="c-top">' + lead + '<span class="c-title" data-el="title"></span>' + badge + '</span>' +
+    '<span class="c-top">' + lead + '<span class="c-title" data-el="title"></span>' + ago + badge + '</span>' +
+    (lastFirst ? last : '') +
     '<span class="c-ask" data-el="ask"></span>' +
     '<span class="c-place">' + ownerChip(t) + placeChip(t) + srcChip(t) + '</span>' +
     '<span class="c-meta"><span class="c-agent">' + (IC[t.agent] || IC.bot) + esc(agentName(t.agent)) + modeIcon(t) + '</span>' + branch +
     '<span class="c-time">' + IC.clock + '<span data-el="time"></span></span></span>' +
     subsLine(t) +
-    '<span class="c-last" data-el="last"></span>' +
+    (lastFirst ? '' : last) +
     (t.state === 'running' ? '<span class="ibar" aria-hidden="true"></span>' : '')
   )
 }
@@ -244,8 +266,10 @@ function updateCard(el, t) {
     el.className = 'card card--' + t.state + (isError(t) ? ' card--error' : isLimited(t) ? ' card--limit' : isScheduled(t) ? ' card--scheduled' : '')
     el.style.setProperty('--ph', String(placeHue(t.projectName)))
     el.innerHTML = cardInner(t)
-    el.setAttribute('aria-label', t.title + ', ' + stateLabel(t.state) + ', ' + agentName(t.agent) + '. ' + T('card.hint'))
   }
+  const aria = t.title + ', ' + stateLabel(t.state) + ', ' + agentName(t.agent) + '. ' + T(S.clickOpensDetail ? 'card.hintDetail' : 'card.hint')
+  if (el.getAttribute('aria-label') !== aria) el.setAttribute('aria-label', aria)
+  updateJump(el, t)
   el.classList.toggle('is-open', S.panelOpen && S.active === t.id)
   el.classList.toggle('card--fresh', isFresh(t))
   const last = lastText(t)
@@ -261,6 +285,11 @@ function updateCard(el, t) {
   if (askEl && askEl.textContent !== ask) askEl.textContent = ask
   const time = el.querySelector('[data-el="time"]')
   if (time) time.textContent = timer(t).text
+  const agoEl = el.querySelector('[data-el="ago"]')
+  if (agoEl) {
+    const a = fmtAgo(t.since)
+    if (agoEl.textContent !== a) { agoEl.textContent = a; agoEl.title = fmtClock(t.since) }
+  }
 }
 
 // A card is a div with role=button so a done card can hold its own clear button.
@@ -278,7 +307,7 @@ function makeCard(t) {
     e.preventDefault()
     openCard(t.id, e)
   })
-  el.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); openCard(t.id, { ctrlKey: true }) } })
+  el.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); openCard(t.id, null, true) } })
   return el
 }
 
@@ -354,7 +383,15 @@ function render(opts = {}) {
   $('#par-dec').disabled = S.maxParallel === 0
   const live$ = $('.live')
   live$.classList.toggle('is-idle', c.running === 0)
-  $('#live-text').textContent = T(c.running === 1 ? 'live.one' : 'live.many', { n: c.running }) + (c.waiting ? ' · ' + T('live.waiting', { n: c.waiting }) : '')
+  $('#live-text').textContent = T(c.running === 1 ? 'live.one' : 'live.many', { n: c.running })
+  // Who waits for you: amber, and a button to the first one.
+  const lw = $('#live-wait')
+  lw.hidden = !c.waiting
+  if (c.waiting) lw.lastElementChild.textContent = T('live.waiting', { n: c.waiting })
+  // An empty board explains the flow in its first column.
+  const eq = $('[data-empty="queued"]')
+  const eqText = T(S.tasks.length ? 'empty.queued' : 'empty.first')
+  if (eq.textContent !== eqText) eq.textContent = eqText
 
   // transitions -> pipe tokens
   const edges = []
@@ -424,16 +461,57 @@ function fire(edges) {
   })
 }
 
+/* ---------- jump to Orca ---------- */
+/** Opens the task's agent in Orca, then says on its card where it went for a few seconds: the
+ *  terminal's tab and its place among the workspace's terminals, so it can be told from the others. */
+const JUMP_MS = 4500
+let jumpTimer = 0
+async function jumpTo(id) {
+  let r
+  try {
+    r = await call('pod.open', { id })
+  } catch {
+    r = { focused: false }
+  }
+  const place = r.index && r.count > 1
+  const text = !r.focused ? T('jump.fail')
+    : r.via === 'workspace' ? T('jump.workspace')
+    : r.tab && place ? T('jump.to', { tab: r.tab, n: r.index, of: r.count })
+    : r.tab ? T('jump.toTab', { tab: r.tab })
+    : place ? T('jump.toPlace', { n: r.index, of: r.count })
+    : ''
+  S.jump = text ? { id, text, ok: r.via === 'terminal' } : null
+  clearTimeout(jumpTimer)
+  if (S.jump) jumpTimer = setTimeout(() => { S.jump = null; render({ animate: false }) }, JUMP_MS)
+  render({ animate: false })
+}
+
+/** The card's "→ tab · terminal 3 of 8" line while a jump is fresh. */
+function updateJump(el, t) {
+  const j = S.jump && S.jump.id === t.id ? S.jump : null
+  let jEl = el.querySelector('[data-el="jump"]')
+  if (!j) { if (jEl) jEl.remove(); return }
+  if (!jEl) {
+    jEl = document.createElement('span')
+    jEl.dataset.el = 'jump'
+    jEl.setAttribute('role', 'status')
+    el.appendChild(jEl)
+  }
+  jEl.className = 'c-jump' + (j.ok ? '' : ' c-jump--warn')
+  if (jEl.textContent !== j.text) jEl.textContent = j.text
+}
+
 /* ---------- side panel ---------- */
 /** Click opens the agent itself in Orca; Ctrl/Cmd+Click (or middle click) opens Pod's detail panel.
- *  A task with no agent yet (queued) always opens the detail. */
-function openCard(id, e) {
+ *  The "Click opens the detail" setting swaps the two. A task with no agent yet (queued) always
+ *  opens the detail. */
+function openCard(id, e, panel = false) {
   const t = byId(id)
   if (!t) return
-  const inPanel = !!(e && (e.ctrlKey || e.metaKey))
+  const inPanel = panel || !!(e && (e.ctrlKey || e.metaKey)) !== S.clickOpensDetail
   if (!inPanel && (t.terminalId || t.workspaceId)) {
     if (e && e.preventDefault) e.preventDefault()
-    call('pod.open', { id }).catch(() => {})
+    jumpTo(id)
     return
   }
   if (!S.tabs.includes(id)) S.tabs.push(id)
@@ -587,6 +665,17 @@ async function sendReply() {
 }
 
 /* ---------- composer ---------- */
+/** Under the composer while you type: what Add will do, with which agent, and the keys. */
+function renderHint() {
+  const hint = $('#aq-hint')
+  const has = !!$('#aq-input').value.trim()
+  const t = S.targets.find((x) => x.id === $('#aq-project').value)
+  hint.hidden = !has || !t
+  if (hint.hidden) return
+  const where = esc(T('hint.' + (t.kind === 'git' ? 'git' : t.kind === 'bot' ? 'bot' : 'folder'), { name: '\u0000' })).replace('\u0000', '<b>' + esc(t.name) + '</b>')
+  hint.innerHTML = '<span>' + where + '</span><span>· ' + esc(agentName($('#aq-agent').value)) + '</span><span>· ' + T('hint.keys') + '</span>'
+}
+
 const GROUPS = ['git', 'folder', 'bot']
 function renderTargets(state) {
   const sel = $('#aq-project')
@@ -606,6 +695,9 @@ function renderTargets(state) {
   const t = state.targets.find((x) => x.id === sel.value)
   sel.title = t ? T(t.kind === 'git' ? 'target.gitTitle' : 'target.wsTitle', { name: t.name }) : ''
   if (!S.agentTouched) $('#aq-agent').value = state.defaultAgent in AGENTS ? state.defaultAgent : 'claude'
+  // The project select wears the project's colour, like its chip on the cards.
+  sel.style.setProperty('--ph', String(placeHue(t ? t.name : '')))
+  renderHint()
 }
 
 async function addTask() {
@@ -622,6 +714,7 @@ async function addTask() {
     const state = await call('pod.add', { title, agent: $('#aq-agent').value, targetId })
     input.value = ''
     autosize()
+    renderHint()
     const fresh = state.tasks.find((t) => !before.has(t.id))
     apply(state, { flyId: fresh && fresh.id })
   } catch {
@@ -687,6 +780,7 @@ function apply(state, opts = {}) {
   if (state.language && state.language !== LANG) setLang(state.language)
   S.tasks = state.tasks
   S.hiddenLanes = state.hiddenLanes || []
+  if ('clickOpensDetail' in state) S.clickOpensDetail = !!state.clickOpensDetail
   if (state.agents) for (const o of $('#aq-agent').options) o.hidden = o.disabled = !state.agents.includes(o.value)
   if (state.targets) { S.targets = state.targets; S.maxParallel = state.maxParallel; renderTargets(state) }
   render(opts)
@@ -711,7 +805,16 @@ function applyStatic() {
   for (const el of $$('[data-i18n-ph]')) el.placeholder = T(el.dataset.i18nPh)
   for (const el of $$('[data-i18n-aria]')) el.setAttribute('aria-label', T(el.dataset.i18nAria))
   for (const el of $$('[data-i18n-title]')) el.title = T(el.dataset.i18nTitle)
-  for (const b of $$('[data-lang]')) b.setAttribute('aria-checked', String(b.dataset.lang === LANG))
+  for (const b of $$('[data-lang]')) {
+    b.setAttribute('aria-checked', String(b.dataset.lang === LANG))
+    if (!b._flag) { b._flag = true; b.insertAdjacentHTML('afterbegin', FLAG[b.dataset.lang]) }
+  }
+  $('.lang-cur').innerHTML = FLAG[LANG] + LANG.toUpperCase()
+}
+function langMenu(open) {
+  $('#lang-menu').hidden = !open
+  $('#lang-btn').setAttribute('aria-expanded', String(open))
+  if (open) $('#lang-menu [aria-checked="true"]')?.focus()
 }
 
 function setLang(lang) {
@@ -726,9 +829,14 @@ function setLang(lang) {
   measureHeader()
 }
 
+$('#lang-btn').addEventListener('click', () => langMenu($('#lang-menu').hidden))
+document.addEventListener('click', (e) => { if (!e.target.closest('#lang')) langMenu(false) })
+$('#lang').addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#lang-menu').hidden) { e.stopPropagation(); langMenu(false); $('#lang-btn').focus() } })
 $('#lang').addEventListener('click', async (e) => {
   const b = e.target.closest('[data-lang]')
-  if (!b || b.dataset.lang === LANG) return
+  if (!b) return
+  langMenu(false)
+  if (b.dataset.lang === LANG) return
   setLang(b.dataset.lang)
   render({ animate: false })
   try { apply(await call('pod.setLanguage', { language: LANG })) } catch {}
@@ -747,12 +855,19 @@ $('#par-dec').addEventListener('click', () => setParallel(S.maxParallel <= 1 ? 0
 $('#par-inc').addEventListener('click', () => setParallel(Math.min(50, S.maxParallel + 1)))
 // Enter adds the task, Shift+Enter starts a new line; the box grows with the text.
 $('#aq-input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); addTask() } })
-$('#aq-input').addEventListener('input', autosize)
+$('#aq-input').addEventListener('input', () => { autosize(); renderHint() })
 addEventListener('resize', autosize)
-$('#aq-agent').addEventListener('change', () => { S.agentTouched = true })
+$('#aq-agent').addEventListener('change', () => { S.agentTouched = true; renderHint() })
+$('#live-wait').addEventListener('click', () => {
+  const w = S.tasks.find((t) => t.state === 'waiting')
+  if (!w) return
+  cards.get(w.id)?.scrollIntoView({ block: 'center', behavior: reduced ? 'auto' : 'smooth' })
+  jumpTo(w.id)
+})
 $('#aq-project').addEventListener('change', () => renderTargets({ targets: S.targets, defaultTargetId: null, defaultAgent: $('#aq-agent').value }))
 $('#mic').addEventListener('click', toggleMic)
-if (!SR) $('#mic').disabled = true
+// No dictation on this machine: no microphone button at all.
+if (!SR) $('#mic').closest('.tipwrap').hidden = true
 for (const el of $$('[data-logo]')) el.innerHTML = logo(el.dataset.logo)
 applyStatic()
 micTip('')
@@ -764,7 +879,7 @@ $('#tabs').addEventListener('click', (e) => {
   else if (sel) { S.active = sel.dataset.tab; render({ animate: false }); pollLog() }
 })
 $('#close-panel').addEventListener('click', () => { S.panelOpen = false; render({ animate: false }) })
-const openActive = () => { if (S.active) call('pod.open', { id: S.active }).catch(() => {}) }
+const openActive = () => { if (S.active) jumpTo(S.active) }
 $('#open-orca').addEventListener('click', openActive)
 $('#d-focus').addEventListener('click', openActive)
 $('#d-remove').addEventListener('click', async () => {

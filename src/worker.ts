@@ -9,7 +9,7 @@ import { mkdtemp, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/p
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { PodState, SubAgent, Target, Task, TaskState } from './protocol'
+import type { OpenResult, PodState, SubAgent, Target, Task, TaskState } from './protocol'
 import { LANGS, translator } from './messages'
 import { clip, findStart, looksLikeToken, optionButtons, tgCall, type TgChat, type TgMessage, type TgUpdate } from './telegram'
 import { parseMenu, type Menu } from './menu'
@@ -183,7 +183,7 @@ export function cleanLines(lines: string[]): string[] {
       .trim()
     if (l.length < 3 || !/[a-z0-9]/i.test(l)) continue
     if (/^(>|›|\$\s*$|Tip:)/.test(l)) continue
-    if (/(\? for shortcuts|esc to interrupt|bypass permissions|accept edits|auto-accept|ctrl\+[a-z] to|shift\+tab)/i.test(l)) continue
+    if (/(\? for shortcuts|esc to interrupt|bypass permissions|accept edits|auto-accept|ctrl\+[a-z] to|shift\+tab|\b(auto|plan) mode on\b)/i.test(l)) continue
     // agent status lines: "repo | model effort (alt+p) | ctx:33%"
     if (/\bctx:\s*\d+%|\(alt\+[a-z]|\btokens?\b.*\|/i.test(l) || (l.match(/ \| /g) ?? []).length >= 2) continue
     out.push(l.length > 240 ? l.slice(0, 239) + '…' : l)
@@ -250,6 +250,38 @@ export async function readSubagents(sessionDir: string, now = Date.now()): Promi
   return out.sort((a, b) => b.at - a.at)
 }
 
+/** Where a conversation id was last found outside its workspace's project folder. */
+const movedConversations = new Map<string, string>()
+
+async function findConversation(base: string, conversationId: string): Promise<string | null> {
+  const known = movedConversations.get(conversationId)
+  if (known) {
+    try {
+      await stat(known + '.jsonl')
+      return known
+    } catch {
+      movedConversations.delete(conversationId)
+    }
+  }
+  let dirs: string[]
+  try {
+    dirs = await readdir(base)
+  } catch {
+    return null
+  }
+  for (const d of dirs) {
+    const p = join(base, d, conversationId)
+    try {
+      await stat(p + '.jsonl')
+      movedConversations.set(conversationId, p)
+      return p
+    } catch {
+      // not in this one
+    }
+  }
+  return null
+}
+
 /** A session's folder: exact when the Claude conversation id is known (terminal agents report it),
  *  else, for a chat, the most recently written session of its workspace. */
 export async function sessionDirFor(projectDir: string, conversationId: string | null | undefined, allowLatest: boolean): Promise<string | null> {
@@ -263,6 +295,10 @@ export async function sessionDirFor(projectDir: string, conversationId: string |
         // not there: try the next form, then fall through (a chat's Orca session id)
       }
     }
+    // the terminal changed folder (cd) before starting Claude: the conversation is under another
+    // project folder. Its id is unique, so look for it there.
+    const moved = await findConversation(dirname(projectDir), conversationId)
+    if (moved) return moved
   }
   if (!allowLatest) return null
   let names: string[]
@@ -429,6 +465,68 @@ export function nextWake(lines: string[], now = Date.now()): Wake | null {
   return best
 }
 
+const INTERRUPTED = /^\[Request interrupted/
+
+/** Lines that start or end a background command: its launch, its completion notice, a kill. */
+const BACKGROUND_LINE = /backgroundTaskId|<task-notification>|"(TaskStop|KillShell|KillBash)"/
+/** A background command with no news for this long died with its terminal. */
+const BACKGROUND_MAX_MS = 12 * 3600_000
+
+/** Background commands the session launched (Bash run_in_background) that have not reported
+ *  finished nor been stopped: when its turn ends, the session still waits for them. */
+export function pendingBackground(lines: string[], now = Date.now()): string[] {
+  const open = new Map<string, number>()
+  for (const raw of lines) {
+    if (!BACKGROUND_LINE.test(raw)) continue
+    let o: { isSidechain?: boolean; timestamp?: string; toolUseResult?: { backgroundTaskId?: string }; message?: { content?: unknown } }
+    try {
+      o = JSON.parse(raw)
+    } catch {
+      continue
+    }
+    if (o.isSidechain) continue
+    const id = o.toolUseResult && typeof o.toolUseResult === 'object' ? o.toolUseResult.backgroundTaskId : undefined
+    if (id) open.set(id, o.timestamp ? Date.parse(o.timestamp) || now : now)
+    for (const m of raw.matchAll(/<task-id>([^<]+)<\/task-id>/g)) open.delete(m[1])
+    if (Array.isArray(o.message?.content)) {
+      for (const c of o.message.content as { type?: string; name?: string; input?: Record<string, unknown> }[]) {
+        if (c?.type !== 'tool_use' || !/^(TaskStop|KillShell|KillBash)$/.test(c.name ?? '')) continue
+        const k = String(c.input?.task_id ?? c.input?.shell_id ?? c.input?.bash_id ?? '')
+        if (k) open.delete(k)
+      }
+    }
+  }
+  return [...open].filter(([, at]) => now - at < BACKGROUND_MAX_MS).map(([id]) => id)
+}
+
+/** The text parts of a user or assistant message. */
+function userText(content: unknown): string {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((c: { type?: string }) => c && c.type === 'text')
+    .map((c: { text?: string }) => c.text ?? '')
+    .join('\n')
+    .trim()
+}
+
+/** The session's last reply (the text of its last assistant message), or null. */
+export function lastAssistantText(lines: string[]): string | null {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i]
+    if (!raw.includes('"type":"assistant"')) continue
+    try {
+      const o = JSON.parse(raw) as { type?: string; isSidechain?: boolean; message?: { content?: unknown } }
+      if (o.isSidechain || o.type !== 'assistant') continue
+      const text = userText(o.message?.content)
+      if (text) return text
+    } catch {
+      continue
+    }
+  }
+  return null
+}
+
 /** True when the session's last turn is over: its `turn_duration` marker comes after the last
  *  user or assistant message. Orca can keep reporting such a session as working. */
 export function turnEnded(lines: string[]): boolean {
@@ -437,9 +535,11 @@ export function turnEnded(lines: string[]): boolean {
     const isTurn = raw.includes('"turn_duration"')
     if (!isTurn && !raw.includes('"type":"user"') && !raw.includes('"type":"assistant"')) continue
     try {
-      const o = JSON.parse(raw) as { type?: string; subtype?: string; isSidechain?: boolean }
+      const o = JSON.parse(raw) as { type?: string; subtype?: string; isSidechain?: boolean; message?: { content?: unknown } }
       if (o.isSidechain) continue
       if (o.type === 'system' && o.subtype === 'turn_duration') return true
+      // an interruption (Esc, a refused permission) ends the turn without a turn_duration
+      if (o.type === 'user' && INTERRUPTED.test(userText(o.message?.content))) return true
       if (o.type === 'user' || o.type === 'assistant') return false
     } catch {
       continue
@@ -507,7 +607,7 @@ export async function scheduleLines(file: string): Promise<string[]> {
       carry = buf.slice(done)
       if (done === 0) continue
       for (const raw of decoder.decode(buf.subarray(0, done)).split('\n')) {
-        if (raw.length > SCHEDULE_MAX_LINE || !(raw.includes('ScheduleWakeup') || raw.includes('Cron') || raw.includes('nextFireAt'))) continue
+        if (raw.length > SCHEDULE_MAX_LINE || !(raw.includes('ScheduleWakeup') || raw.includes('Cron') || raw.includes('nextFireAt') || BACKGROUND_LINE.test(raw))) continue
         // the request copies Claude logs hold the same tool calls again
         if (raw.startsWith('{"type":"api-request') || raw.startsWith('{"type":"tools-used"')) continue
         scan.lines.push(raw)
@@ -696,10 +796,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     const doneVisible = typeof s.doneVisible === 'number' ? s.doneVisible : 6
     const defaultAgent = typeof s.defaultAgent === 'string' ? s.defaultAgent : 'claude'
     const showOrcaAgents = s.showOrcaAgents !== false
+    const clickOpensDetail = s.clickOpensDetail === true
     const language = typeof s.language === 'string' && (LANGS as string[]).includes(s.language) ? s.language : 'en'
     const hiddenLanes = ['claude', 'codex'].filter((a) => s['show' + a.charAt(0).toUpperCase() + a.slice(1) + 'Lane'] === false)
     const telegramEvents = s.telegramEvents === 'off' || s.telegramEvents === 'done' ? s.telegramEvents : 'waiting'
-    return { maxParallel, doneVisible, defaultAgent, showOrcaAgents, language, hiddenLanes, telegramEvents }
+    return { maxParallel, doneVisible, defaultAgent, showOrcaAgents, clickOpensDetail, language, hiddenLanes, telegramEvents }
   }
 
   /** Every place a task can run: Git projects (new worktree), folder projects and bots (their
@@ -764,6 +865,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       language: s.language,
       hiddenLanes: [...new Set([...s.hiddenLanes, ...(inst ? ['claude', 'codex'].filter((a) => !inst.has(a)) : [])])],
       agents: inst ? ['claude', 'codex'].filter((a) => inst.has(a)) : null,
+      clickOpensDetail: s.clickOpensDetail,
     }
   }
 
@@ -1255,11 +1357,22 @@ export default function activate(orca: OrcaWorkerApi): void {
       const active = t.state === 'running' || t.state === 'waiting' || (t.state === 'queued' && (!!t.wakeAt || t.limit !== undefined) && t.wakeKind !== 'automation')
       // a done card is read once, only to learn what it was asked (for a generic title)
       const once = t.state === 'done' && !t.prompt && !deepRead.has(t.id)
-      if ((!active && !once) || t.agent !== 'claude') continue
+      // a recent done card is watched for its background sub-agents: one that works again wakes the
+      // session, while Orca may have no news (it kept reporting working)
+      const recent = t.state === 'done' && !t.bot && !!t.sessionId && Date.now() - t.since < RECENT_DONE_MS
+      if ((!active && !once && !recent) || t.agent !== 'claude') continue
       const path = t.workspaceId ? ws.get(t.workspaceId)?.path : undefined
       if (!path) continue
       const dir = await sessionDirFor(claudeProjectDir(path), t.sessionId, !t.terminalId)
       if (!dir) continue
+      if (t.state === 'done') {
+        if ((await readSubagents(dir)).some((x) => x.running && x.at > t.since)) {
+          move(t, 'running', tr('note.resumed'))
+          changed = true
+          continue
+        }
+        if (!once) continue
+      }
       if (once) {
         deepRead.set(t.id, Date.now())
         const a = await readActivity(dir + '.jsonl', DEEP_TAIL_BYTES)
@@ -1277,8 +1390,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         t.subagents = subs.length ? subs : undefined
         changed = true
       }
-      // Sub-agents still running in the background: the session is busy even if its own turn ended.
-      const busy = subs.some((x) => x.running)
+      // Sub-agents or commands still running in the background: the session is busy even if its
+      // own turn ended (it wakes up when they finish).
+      const busy = subs.some((x) => x.running) || pendingBackground(await scheduleLines(dir + '.jsonl')).length > 0
       if (t.state === 'queued') {
         // It works again: sub-agents running, or (after a usage limit) writes to its transcript
         const resumed = t.limit !== undefined && !(await quietFor(dir + '.jsonl', Date.now() - t.since - 30_000))
@@ -1298,18 +1412,23 @@ export default function activate(orca: OrcaWorkerApi): void {
           continue
         }
       }
-      // Orca still says working, but the turn is over and a wake-up is scheduled: it is sleeping.
-      if (!busy && t.state === 'running' && !t.awaitPickup && (await asleep(dir + '.jsonl'))) {
+      // Orca still says working (or waiting for a permission that was refused), but the turn is
+      // over: with a wake-up scheduled it is sleeping, without one it is done (Orca missed the end
+      // of the turn).
+      if (!busy && (t.state === 'running' || t.state === 'waiting') && !t.awaitPickup && (await asleep(dir + '.jsonl'))) {
         const w = await scheduleFor(t)
+        t.activity = undefined
         if (w) {
           t.wakeAt = w.at
           t.wakeKind = w.kind
           t.wakeLabel = w.label
-          t.activity = undefined
           move(t, 'queued', tr(w.kind === 'loop' ? 'note.loop' : 'note.cron'))
-          changed = true
-          continue
+        } else {
+          move(t, 'done')
+          await captureLast(t, true)
         }
+        changed = true
+        continue
       }
       // What it is doing now, and what it was asked last
       let act = await readActivity(dir + '.jsonl')
@@ -1366,6 +1485,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Updates the card's last line. Done or waiting: the agent's last reply (Orca's own record).
    *  Running: that reply only if it came after the task was sent, else "working…". Agents Orca has
    *  no reply for yet fall back to the terminal's newest text. */
+  /** The last reply in a Claude task's transcript, or null. */
+  async function transcriptReply(t: Task): Promise<string | null> {
+    const path = t.workspaceId ? (await workspaces()).get(t.workspaceId)?.path : undefined
+    if (!path || !t.sessionId) return null
+    const dir = await sessionDirFor(claudeProjectDir(path), t.sessionId, false)
+    if (!dir) return null
+    const text = lastAssistantText(await tailLines(dir + '.jsonl', 512 * 1024))
+    return text ? text.replace(/\s+/g, ' ').trim() : null
+  }
+
   async function captureLast(t: Task, force = false): Promise<void> {
     const reply = orcaKey(t) ? (await lastReplies(force)).get(orcaKey(t) as string) : undefined
     const fresh = reply && reply.at >= (t.sentAt ?? 0)
@@ -1379,6 +1508,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       return
     }
     if (t.bot) return
+    // a Claude terminal Orca has no reply for: its transcript has it, the terminal only its chrome
+    if (t.state === 'done' && t.agent === 'claude') {
+      const said = await transcriptReply(t)
+      if (said) {
+        t.last = said.length > 240 ? said.slice(0, 239) + '…' : said
+        return
+      }
+    }
     const lines = await readTail(t)
     if (!lines.length) return
     t.last = lines[lines.length - 1]
@@ -1737,6 +1874,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       t.wakeLabel = w.label
       return true
     }
+    // Moved to Done because its turn ended while Orca kept reporting working or waiting: that same
+    // report, older than the move, does not bring it back.
+    if (col !== 'done' && t.state === 'done' && at && at <= t.since) return false
     // Still idle before its scheduled wake-up: nothing to re-read yet.
     if (col === 'done' && t.state === 'queued' && t.wakeAt && Date.now() < t.wakeAt + 60_000) return false
     // An agent stopped by its usage limit is not done: it waits for the limit to reset (or for
@@ -1796,6 +1936,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     return true
   }
 
+  /** When a reported state began. The main agent's start time is it only when the main agent is in
+   *  that state: a session whose sub-agents or background commands work while its own turn is over
+   *  is reported working, with its main agent done since before. */
+  const eventAt = (p: { state: AgentState; receivedAt: number; mainAgent?: { state: AgentState; stateStartedAt: number } }) =>
+    p.mainAgent && p.mainAgent.state === p.state ? p.mainAgent.stateStartedAt : p.receivedAt
+
   orca.events.on('agent.status.changed', (p) =>
     serial(async () => {
       const t = await findTaskAsync(p)
@@ -1803,7 +1949,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const tt = tabTitle(p.title, [agentLabel(t.agent), t.projectName, t.bot, t.byBot])
         const retitled = !!tt && tt !== t.tabTitle
         if (retitled) t.tabTitle = tt
-        if ((await applyAgentState(t, p.state, p, p.mainAgent?.stateStartedAt ?? p.receivedAt)) || retitled) {
+        if ((await applyAgentState(t, p.state, p, eventAt(p))) || retitled) {
           await save()
           await dispatch()
         }
@@ -1819,7 +1965,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const agents = (await agentsIn(w.id)) ?? []
       const row =
         agents.find((a) => (p.terminalId && a.terminalId === p.terminalId) || (p.sessionId && a.sessionId === p.sessionId)) ??
-        ({ terminalId: p.terminalId ?? null, sessionId: p.sessionId ?? null, title: p.title ?? null, agent: null, state: p.state, stateStartedAt: p.mainAgent?.stateStartedAt ?? p.receivedAt } as AgentRow)
+        ({ terminalId: p.terminalId ?? null, sessionId: p.sessionId ?? null, title: p.title ?? null, agent: null, state: p.state, stateStartedAt: eventAt(p) } as AgentRow)
       if (await adopt(w, { ...row, state: p.state }, true)) await save()
     })
   )
@@ -2071,26 +2217,41 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  async function focusTask(t: Task): Promise<boolean> {
+  /** Shows the task's agent in Orca: its terminal, else its workspace. Says where it went, so the
+   *  card can name the terminal among the others open in that workspace. */
+  async function focusTask(t: Task): Promise<OpenResult> {
     if (t.terminalId) {
       try {
         const r = await orca.host.call('terminal.focus', { terminalId: t.terminalId })
-        if (r.focused) return true
+        if (r.focused) return { focused: true, via: 'terminal', ...(await terminalPlace(t)) }
       } catch {
         // fall back to the workspace
       }
     }
     if (t.workspaceId) {
       await orca.host.call('workspace.open', { workspaceId: t.workspaceId })
-      return true
+      return { focused: true, via: 'workspace' }
     }
-    return false
+    return { focused: false }
+  }
+
+  /** The terminal's tab title and its place (1-based) among its workspace's terminals. */
+  async function terminalPlace(t: Task): Promise<{ tab?: string; index?: number; count?: number }> {
+    if (!t.workspaceId || !t.terminalId) return {}
+    try {
+      const { terminals } = await orca.host.call('terminal.list', { workspaceId: t.workspaceId })
+      const i = terminals.findIndex((x) => x.id === t.terminalId)
+      if (i < 0) return {}
+      return { ...(terminals[i].title ? { tab: terminals[i].title } : {}), index: i + 1, count: terminals.length }
+    } catch {
+      return {}
+    }
   }
 
   orca.panels.handle('pod.open', async (input) => {
     await ready
     const t = tasks.find((x) => x.id === input.id)
-    return { focused: t ? await focusTask(t) : false }
+    return t ? await focusTask(t) : { focused: false }
   })
 
   orca.commands.register('pod.focusWaiting', async () => {
