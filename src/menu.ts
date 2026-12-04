@@ -46,6 +46,9 @@ export function parseMenu(raw: string[]): Menu | null {
       break
     }
   }
+  // A screen with no hint line (Claude's "Review your answers"): the options end it and the
+  // cursor sits on one of them.
+  if (f < 0 && OPTION.test(lines[lines.length - 1]) && lines.slice(-12).some((l) => /^\s*❯\s*\d{1,2}\.\s/.test(l))) f = lines.length
   if (f < 0) return null
   while (f > 0 && FOOTER_PART.test(lines[f - 1]) && !OPTION.test(lines[f - 1])) f--
   const rules = lines.filter((l) => RULE.test(l)).map((l) => l.replace(/\s+$/, '').length)

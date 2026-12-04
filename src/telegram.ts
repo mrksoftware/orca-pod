@@ -3,29 +3,47 @@
 // person sending /start to the bot, and never rebound on its own.
 
 export type TgChat = { id: number; name: string }
+export type TgMessage = {
+  message_id: number
+  text?: string
+  date?: number
+  chat?: { id: number; type?: string; first_name?: string; last_name?: string; username?: string }
+  reply_to_message?: { message_id: number }
+}
 export type TgUpdate = {
   update_id: number
-  message?: { text?: string; date?: number; chat?: { id: number; type?: string; first_name?: string; last_name?: string; username?: string } }
+  message?: TgMessage
+  callback_query?: { id: string; data?: string; from?: { id: number }; message?: TgMessage }
 }
-export type TgApi = (token: string, method: string, params?: Record<string, unknown>) => Promise<unknown>
+/** `timeoutMs` and `signal` for the long poll of getUpdates. */
+export type TgCallOptions = { timeoutMs?: number; signal?: AbortSignal }
+export type TgApi = (token: string, method: string, params?: Record<string, unknown>, opts?: TgCallOptions) => Promise<unknown>
 
 /** Longest text sent; Telegram's own limit is 4096 characters. */
 const MAX_TEXT = 3500
 const TIMEOUT_MS = 15_000
 
 /** Calls the Bot API. Errors carry Telegram's description only: the URL holds the token. */
-const fetchApi: TgApi = async (token, method, params = {}) => {
+const fetchApi: TgApi = async (token, method, params = {}, opts = {}) => {
   let r: Response
+  const ctl = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => ((timedOut = true), ctl.abort()), opts.timeoutMs ?? TIMEOUT_MS)
+  const stop = () => ctl.abort()
+  opts.signal?.addEventListener('abort', stop)
   try {
+    if (opts.signal?.aborted) throw new Error('stopped')
     r = await fetch('https://api.telegram.org/bot' + token + '/' + method, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(params),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: ctl.signal,
     })
-  } catch (e) {
-    const name = e && typeof e === 'object' && 'name' in e ? String((e as { name: unknown }).name) : ''
-    throw new Error(name === 'TimeoutError' ? 'Telegram did not answer' : 'Telegram is not reachable')
+  } catch {
+    throw new Error(timedOut ? 'Telegram did not answer' : opts.signal?.aborted ? 'stopped' : 'Telegram is not reachable')
+  } finally {
+    clearTimeout(timer)
+    opts.signal?.removeEventListener('abort', stop)
   }
   const j = (await r.json().catch(() => null)) as { ok?: boolean; result?: unknown; description?: string } | null
   if (!j?.ok) throw Object.assign(new Error(j?.description || 'Telegram error ' + r.status), { status: r.status })
@@ -34,7 +52,7 @@ const fetchApi: TgApi = async (token, method, params = {}) => {
 
 let api: TgApi = fetchApi
 /** Calls the Bot API; tests swap it with `setTelegramApi`. */
-export const tgCall: TgApi = (token, method, params) => api(token, method, params)
+export const tgCall: TgApi = (token, method, params, opts) => api(token, method, params, opts)
 export function setTelegramApi(fn: TgApi | null): void {
   api = fn ?? fetchApi
 }
@@ -59,4 +77,9 @@ export function clip(text: string, max = MAX_TEXT): string {
 /** Looks like a Bot API token (`<digits>:<35 chars>`). */
 export function looksLikeToken(s: string): boolean {
   return /^\d{5,}:[A-Za-z0-9_-]{30,}$/.test(s)
+}
+
+/** Inline buttons for a choice's options (not the type-your-own one: a reply does that). */
+export function optionButtons(options: { n: number; label: string; input: boolean }[]): { text: string; callback_data: string }[][] {
+  return options.filter((o) => !o.input).map((o) => [{ text: clip(o.n + '. ' + o.label, 60), callback_data: 'o:' + o.n }])
 }

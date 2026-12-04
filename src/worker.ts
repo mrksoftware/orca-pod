@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { PodState, SubAgent, Target, Task, TaskState } from './protocol'
 import { LANGS, translator } from './messages'
-import { clip, findStart, looksLikeToken, tgCall, type TgChat, type TgUpdate } from './telegram'
+import { clip, findStart, looksLikeToken, optionButtons, tgCall, type TgChat, type TgMessage, type TgUpdate } from './telegram'
 import { parseMenu, type Menu } from './menu'
 
 export { setTelegramApi } from './telegram'
@@ -104,10 +104,25 @@ const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex' }
 /** Telegram: the bot token (in secrets), the bound chat (in storage). */
 const TG_TOKEN = 'telegramToken'
 const TG_CHAT = 'telegramChat'
+/** Telegram message id -> the task it was about (and the choice it showed), for buttons and replies. */
+const TG_ALERTS = 'telegramAlerts'
+/** The next Telegram update to read: those before it were handled. */
+const TG_OFFSET = 'telegramOffset'
+/** A Telegram message older than this (the Mac was asleep) is not typed into an agent. */
+const TG_MAX_AGE_MS = 10 * 60_000
+
+/** Stops the Telegram listener of the running activation (on deactivate or a new activate). */
+let stopListening: (() => void) | null = null
+export function deactivate(): void {
+  stopListening?.()
+  stopListening = null
+}
 /** The same message for the same task is not sent again within this time. */
 const TG_REPEAT_MS = 2 * 60_000
 /** An agent adopted already waiting is announced only if it started waiting this recently. */
 const TG_ADOPT_FRESH_MS = 2 * 60_000
+/** How long after an answer the screen is read again for a follow-up choice. */
+const FOLLOW_UP_MS = 2_500
 type AlertKind = 'waiting' | 'failed' | 'limit' | 'done'
 const STOP = new Set(['di', 'a', 'al', 'alla', 'allo', 'su', 'sul', 'sulla', 'in', 'il', 'lo', 'la', 'le', 'i', 'gli', 'del', 'della', 'dei', 'delle', 'per', 'e', 'con', 'da', 'un', 'una', 'nel', 'nella', 'ai', 'agli', 'the', 'to', 'of', 'and'])
 /** An agent found already idle is adopted only if it finished this recently. */
@@ -772,7 +787,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (telegramEvents === 'off' || (kind === 'done' && telegramEvents !== 'done')) return
       const token = await orca.secrets.get(TG_TOKEN).catch(() => null)
       if (!token) return
-      const text = await alertMessage(t, kind)
+      const { text, menu } = await alertMessage(t, kind)
       const prev = tgSent.get(t.id)
       if (prev && prev.sig === text && Date.now() - prev.at < TG_REPEAT_MS) return
       tgSent.set(t.id, { sig: text, at: Date.now() })
@@ -784,8 +799,36 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (chat) void desktop(tr('tg.connected', { name: chat.name }))
       }
       if (!chat) return
-      await tgCall(token, 'sendMessage', { chat_id: chat.id, text, disable_web_page_preview: true })
+      // Agents in a terminal take answers from here: buttons for a choice, a reply for text.
+      const answerable = !!t.terminalId || !!t.bot
+      const buttons = answerable && menu ? optionButtons(menu.options) : []
+      const hint = !answerable || (kind !== 'waiting' && kind !== 'done') ? '' : menu ? (menu.options.some((o) => o.input) ? tr('tg.hintMenuText') : tr('tg.hintMenu')) : tr('tg.hintReply')
+      const r = (await tgCall(token, 'sendMessage', {
+        chat_id: chat.id,
+        text: clip(text + (hint ? '\n\n👉 ' + hint : '')),
+        disable_web_page_preview: true,
+        ...(buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}),
+      })) as { message_id?: number }
+      if (typeof r?.message_id === 'number') await rememberAlert(r.message_id, { task: t.id, ...(menu ? { sig: menuSig(menu) } : {}), at: Date.now() })
     })().catch((e) => orca.log('telegram: ' + errMessage(e)))
+  }
+
+  type Alert = { task: string; sig?: string; at: number }
+  let alerts: Record<string, Alert> | null = null
+  async function alertsMap(): Promise<Record<string, Alert>> {
+    if (!alerts) {
+      const v = await orca.storage.get(TG_ALERTS)
+      alerts = v && typeof v === 'object' && !Array.isArray(v) ? (v as unknown as Record<string, Alert>) : {}
+    }
+    return alerts
+  }
+  async function rememberAlert(messageId: number, a: Alert): Promise<void> {
+    const m = await alertsMap()
+    m[String(messageId)] = a
+    // the last 60 are enough to answer from
+    const keep = Object.entries(m).sort((x, y) => y[1].at - x[1].at).slice(0, 60)
+    alerts = Object.fromEntries(keep)
+    await orca.storage.set(TG_ALERTS, alerts as unknown as never)
   }
 
   /** The choice the agent shows in its terminal right now, if any. */
@@ -813,7 +856,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** The Telegram text for a task: what happened, where (project, branch, folder), the task and
    *  its last request, then what the agent asks with its numbered options. */
-  async function alertMessage(t: Task, kind: AlertKind): Promise<string> {
+  async function alertMessage(t: Task, kind: AlertKind): Promise<{ text: string; menu: Menu | null }> {
     const head = { waiting: '🙋 ' + tr('tg.waiting'), failed: '⚠️ ' + tr('tg.failed'), limit: '⌛ ' + tr('tg.limit'), done: '✅ ' + tr('tg.done') }[kind]
     const out = [head + ' · ' + agentLabel(t.agent)]
     const w = t.workspaceId ? (await workspaces()).get(t.workspaceId) : undefined
@@ -835,7 +878,98 @@ export default function activate(orca: OrcaWorkerApi): void {
       const body = (kind === 'done' ? t.last : t.question || t.last || tr('notif.waiting'))?.trim()
       if (body) out.push('', body)
     }
-    return clip(out.join('\n'))
+    return { text: clip(out.join('\n')), menu }
+  }
+
+  function findOrThrow(id: string): Task {
+    const t = tasks.find((x) => x.id === id)
+    if (!t) throw Object.assign(new Error(tr('err.notFound')), { code: 'invalid_params' })
+    return t
+  }
+
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+  /** The choice on screen, as a short fingerprint: an old button must not answer a newer prompt. */
+  function menuSig(m: Menu): string {
+    return [...m.context, ...m.options.map((o) => o.n + '.' + o.label)].join('\n')
+  }
+
+  /** Answers a task's agent: picks option `option` of the choice on its screen, or sends `text`
+   *  (typed into the choice's own "Type something" field when it shows one). `sig` is the choice
+   *  the answer was meant for: if the screen shows another one now, nothing is typed. Returns what
+   *  was said. Runs inside serial(). */
+  async function answer(t: Task, a: { option?: number; text?: string; sig?: string }): Promise<string> {
+    const text = a.text?.trim()
+    if (t.bot) {
+      if (!text) throw Object.assign(new Error(tr('err.answerText')), { code: 'invalid_params' })
+      // A bot answers by its chat: the reply is mail to the same Home Chat.
+      const sentAt = Date.now()
+      const home = await mailBot(t.bot, t.launchIn as string, text)
+      move(t, 'running', tr('note.afterReply'))
+      markSent(t, home, sentAt)
+      await save()
+      return text
+    }
+    if (!t.terminalId) throw Object.assign(new Error(tr('err.chat')), { code: 'not_permitted' })
+    const term = t.terminalId
+    // The host types only into the active workspace's terminals; for any other (you are away, Orca
+    // shows something else) the Orca CLI types it, as `orca terminal send` does.
+    const cli = (s: string, enter: boolean) => runOrca(['terminal', 'send', '--terminal', term, '--text', s, ...(enter ? ['--enter'] : [])])
+    const send = async (s: string, enter = false) => {
+      // the host refuses empty text: a lone Enter goes through the CLI
+      if (!s) return void (await cli(s, enter))
+      try {
+        await orca.host.call('terminal.sendText', { terminalId: term, text: s, enter })
+      } catch (e) {
+        if (!/outside the active worktree/i.test(errMessage(e))) throw e
+        await cli(s, enter)
+      }
+    }
+    const menu = await screenMenu(t)
+    if (a.sig !== undefined && (!menu || menuSig(menu) !== a.sig)) throw Object.assign(new Error(tr('err.stale')), { code: 'conflict' })
+    let said: string
+    if (a.option !== undefined) {
+      const o = menu?.options.find((x) => x.n === a.option)
+      if (!o || o.input) throw Object.assign(new Error(tr('err.stale')), { code: 'conflict' })
+      // A digit picks the option at once (Claude Code's menus).
+      await send(String(o.n))
+      said = o.n + '. ' + o.label
+    } else if (text) {
+      if (menu) {
+        const field = menu.options.find((x) => x.input)
+        if (!field) throw Object.assign(new Error(tr('err.useOptions')), { code: 'not_permitted' })
+        // Into the menu's own field: its digit, the text, then Enter on its own (sent with the
+        // text, the Enter is lost).
+        await send(String(field.n))
+        await pause(400)
+        await send(text)
+        await pause(400)
+        await send('', true)
+      } else {
+        await send(text, true)
+      }
+      said = text
+    } else {
+      throw Object.assign(new Error(tr('err.answerText')), { code: 'invalid_params' })
+    }
+    move(t, 'running', tr('note.afterReply'))
+    t.last = '› ' + said
+    await save()
+    // A prompt can go on (Claude's next question, its review screen) with no new status from
+    // Orca: look again, and if the agent still waits for you, say so.
+    setTimeout(() => void serial(() => stillAsking(t)).catch(() => undefined), FOLLOW_UP_MS)
+    return said
+  }
+
+  /** After an answer: the agent shows another choice, so it still waits for you. */
+  async function stillAsking(t: Task): Promise<void> {
+    if (t.state !== 'running' || !tasks.includes(t)) return
+    const menu = await screenMenu(t)
+    if (!menu) return
+    move(t, 'waiting')
+    t.question = [menu.context[menu.context.length - 1], ...menu.options.map((o) => o.n + '. ' + o.label)].filter(Boolean).join(' · ')
+    await save()
+    notify(t, 'waiting')
   }
 
   function desktop(body: string): Promise<unknown> {
@@ -1784,23 +1918,15 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('pod.reply', (input) =>
     serial(async () => {
-      const t = tasks.find((x) => x.id === input.id)
-      if (!t) throw Object.assign(new Error(tr('err.notFound')), { code: 'invalid_params' })
-      if (t.bot) {
-        // A bot answers by its chat: the reply is mail to the same Home Chat.
-        const sentAt = Date.now()
-        const home = await mailBot(t.bot, t.launchIn as string, input.text)
-        move(t, 'running', tr('note.afterReply'))
-        markSent(t, home, sentAt)
-        await save()
-        return snapshot()
-      }
-      if (!t.terminalId) throw Object.assign(new Error(tr('err.chat')), { code: 'not_permitted' })
-      await orca.host.call('terminal.sendText', { terminalId: t.terminalId, text: input.text, enter: true })
-      move(t, 'running', tr('note.afterReply'))
-      t.last = '› ' + input.text
-      await save()
+      await answer(findOrThrow(input.id), { text: input.text })
       return snapshot()
+    })
+  )
+
+  orca.panels.handle('pod.answer', (input) =>
+    serial(async () => {
+      const said = await answer(findOrThrow(input.id), input)
+      return { said, state: await snapshot() }
     })
   )
 
@@ -1906,7 +2032,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await ready
     const id = input && typeof input === 'object' && !Array.isArray(input) ? input.id : undefined
     const t = tasks.find((x) => x.id === id)
-    return { text: t ? await alertMessage(t, t.state === 'waiting' ? 'waiting' : 'done') : null }
+    return { text: t ? (await alertMessage(t, t.state === 'waiting' ? 'waiting' : 'done')).text : null }
   })
   // The same from `orca plugin dev request <dir> pod.telegramConnect --data '{"token":"…"}'`,
   // for setting Pod up when Settings are out of reach.
@@ -1974,6 +2100,106 @@ export default function activate(orca: OrcaWorkerApi): void {
     await focusTask(t)
     return tr('cmd.opened', { title: t.title })
   })
+
+  // Telegram: buttons and replies come back by long polling, one listener per worker.
+  const listening = new AbortController()
+  stopListening?.()
+  stopListening = () => listening.abort()
+  const sleep = (ms: number) =>
+    new Promise<void>((r) => {
+      const timer = setTimeout(r, ms)
+      listening.signal.addEventListener('abort', () => (clearTimeout(timer), r()), { once: true })
+    })
+
+  async function listen(): Promise<void> {
+    await ready
+    while (!listening.signal.aborted) {
+      const token = await orca.secrets.get(TG_TOKEN).catch(() => null)
+      const chat = token ? await boundChat() : null
+      if (!token || !chat) {
+        await sleep(10_000)
+        continue
+      }
+      const offset = Number(await orca.storage.get(TG_OFFSET)) || 0
+      const began = Date.now()
+      let updates: TgUpdate[]
+      try {
+        updates = ((await tgCall(token, 'getUpdates', { offset, timeout: 25, allowed_updates: ['message', 'callback_query'] }, { timeoutMs: 40_000, signal: listening.signal })) ?? []) as TgUpdate[]
+      } catch (e) {
+        if (listening.signal.aborted) return
+        // 409: another reader of this bot (an older worker still polling): give it time to stop
+        orca.log('telegram listen: ' + errMessage(e))
+        await sleep((e as { status?: number }).status === 409 ? 30_000 : 10_000)
+        continue
+      }
+      for (const u of updates) {
+        if (listening.signal.aborted) return
+        // marked read before acting: an update is never acted on twice
+        await orca.storage.set(TG_OFFSET, u.update_id + 1)
+        await onUpdate(token, chat, u).catch((e) => orca.log('telegram update: ' + errMessage(e)))
+      }
+      if (!updates.length && Date.now() - began < 1000) await sleep(2_000)
+    }
+  }
+
+  const reply = (token: string, chat: TgChat, to: number | undefined, text: string) =>
+    tgCall(token, 'sendMessage', { chat_id: chat.id, text: clip(text), ...(to ? { reply_parameters: { message_id: to, allow_sending_without_reply: true } } : {}) })
+
+  /** A button pressed or a message written in the bound chat; anything from elsewhere is ignored. */
+  async function onUpdate(token: string, chat: TgChat, u: TgUpdate): Promise<void> {
+    const cq = u.callback_query
+    if (cq) {
+      if (cq.message?.chat?.id !== chat.id || (cq.from && cq.from.id !== chat.id)) return
+      const toast = (text: string) => tgCall(token, 'answerCallbackQuery', { callback_query_id: cq.id, text: clip(text, 190) }).catch(() => undefined)
+      const n = /^o:(\d+)$/.exec(cq.data ?? '')
+      const a = cq.message ? (await alertsMap())[String(cq.message.message_id)] : undefined
+      const t = a && tasks.find((x) => x.id === a.task)
+      if (!n || !a || !t) return void (await toast(tr('tg.gone')))
+      try {
+        const said = await serial(() => answer(t, { option: Number(n[1]), sig: a.sig }))
+        await toast('✅ ' + said)
+        await tgCall(token, 'editMessageReplyMarkup', { chat_id: chat.id, message_id: cq.message?.message_id, reply_markup: { inline_keyboard: [[{ text: '✅ ' + clip(said, 58), callback_data: 'x' }]] } }).catch(() => undefined)
+      } catch (e) {
+        await toast('⚠️ ' + errMessage(e))
+        // the choice changed: take the old buttons away and show the one on screen now
+        await tgCall(token, 'editMessageReplyMarkup', { chat_id: chat.id, message_id: cq.message?.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => undefined)
+        if ((e as { code?: string }).code === 'conflict' && t.state === 'waiting') {
+          tgSent.delete(t.id)
+          notify(t, 'waiting')
+        }
+      }
+      return
+    }
+    const m: TgMessage | undefined = u.message
+    if (!m || m.chat?.id !== chat.id) return
+    const text = m.text?.trim()
+    if (!text) return void (await reply(token, chat, m.message_id, tr('tg.textOnly')))
+    if (/^\/start\b/.test(text)) return
+    if (m.date && Date.now() - m.date * 1000 > TG_MAX_AGE_MS) {
+      return void (await reply(token, chat, m.message_id, tr('tg.tooOld', { min: Math.round((Date.now() - m.date * 1000) / 60_000) })))
+    }
+    let t: Task | undefined
+    if (m.reply_to_message) {
+      const a = (await alertsMap())[String(m.reply_to_message.message_id)]
+      t = a && tasks.find((x) => x.id === a.task)
+      if (!t) return void (await reply(token, chat, m.message_id, tr('tg.gone')))
+    } else {
+      // Not a reply: only when exactly one agent waits is it clear who it is for.
+      const waiting = tasks.filter((x) => x.state === 'waiting' && (x.terminalId || x.bot))
+      if (!waiting.length) return void (await reply(token, chat, m.message_id, tr('tg.noneWaiting')))
+      if (waiting.length > 1) return void (await reply(token, chat, m.message_id, tr('tg.which', { list: waiting.map((x) => '• ' + (x.tabTitle || x.title)).join('\n') })))
+      t = waiting[0]
+    }
+    const target = t
+    try {
+      await serial(() => answer(target, { text }))
+      await reply(token, chat, m.message_id, '✅ ' + tr('tg.sent', { title: target.tabTitle || target.title }))
+    } catch (e) {
+      await reply(token, chat, m.message_id, '⚠️ ' + errMessage(e))
+    }
+  }
+
+  void listen().catch((e) => orca.log('telegram listen stopped: ' + errMessage(e)))
 
   void ready.then(() =>
     serial(async () => {

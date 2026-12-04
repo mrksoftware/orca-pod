@@ -68,6 +68,18 @@ const en = {
   'tg.tokenSaved': 'Telegram token saved. Open t.me/{bot}, press Start, then run "Pod: connect Telegram"',
   'tg.disconnected': 'Telegram disconnected: token and chat forgotten',
   'tg.error': 'Telegram: {e}',
+  'tg.hintMenu': 'Tap an option.',
+  'tg.hintMenuText': 'Tap an option, or reply to this message to type your own answer.',
+  'tg.hintReply': 'Reply to this message to write to the agent.',
+  'tg.sent': 'Sent to {title}',
+  'tg.gone': 'That agent is no longer on the board',
+  'tg.noneWaiting': "No agent is waiting for you. To write to one, reply to its message.",
+  'tg.which': 'More than one agent is waiting: reply to the message of the one you mean.\n{list}',
+  'tg.tooOld': 'This arrived {min} min late, so it was not sent to the agent: send it again.',
+  'tg.textOnly': 'Only text messages reach the agents.',
+  'err.stale': 'That question is no longer on the agent\'s screen',
+  'err.useOptions': 'This prompt only takes one of its options',
+  'err.answerText': 'Write an answer',
 }
 type Key = keyof typeof en
 
@@ -136,6 +148,18 @@ const it: Record<Key, string> = {
   'tg.tokenSaved': 'Token Telegram salvato. Apri t.me/{bot}, premi Avvia, poi lancia "Pod: connect Telegram"',
   'tg.disconnected': 'Telegram scollegato: token e chat dimenticati',
   'tg.error': 'Telegram: {e}',
+  'tg.hintMenu': "Tocca un'opzione.",
+  'tg.hintMenuText': "Tocca un'opzione, oppure rispondi a questo messaggio per scrivere la tua risposta.",
+  'tg.hintReply': "Rispondi a questo messaggio per scrivere all'agente.",
+  'tg.sent': 'Inviato a {title}',
+  'tg.gone': "Quell'agente non è più sulla board",
+  'tg.noneWaiting': 'Nessun agente ti sta aspettando. Per scrivere a uno, rispondi al suo messaggio.',
+  'tg.which': 'Ti aspetta più di un agente: rispondi al messaggio di quello giusto.\n{list}',
+  'tg.tooOld': "È arrivato con {min} min di ritardo, quindi non l'ho mandato all'agente: rimandalo.",
+  'tg.textOnly': 'Agli agenti arrivano solo messaggi di testo.',
+  'err.stale': "Quella domanda non è più sullo schermo dell'agente",
+  'err.useOptions': 'Questa richiesta accetta solo una delle sue opzioni',
+  'err.answerText': 'Scrivi una risposta',
 }
 
 const es: Record<Key, string> = {
@@ -203,6 +227,18 @@ const es: Record<Key, string> = {
   'tg.tokenSaved': 'Token de Telegram guardado. Abre t.me/{bot}, pulsa Iniciar y ejecuta "Pod: connect Telegram"',
   'tg.disconnected': 'Telegram desconectado: token y chat olvidados',
   'tg.error': 'Telegram: {e}',
+  'tg.hintMenu': 'Toca una opción.',
+  'tg.hintMenuText': 'Toca una opción o responde a este mensaje para escribir tu respuesta.',
+  'tg.hintReply': 'Responde a este mensaje para escribir al agente.',
+  'tg.sent': 'Enviado a {title}',
+  'tg.gone': 'Ese agente ya no está en el tablero',
+  'tg.noneWaiting': 'Ningún agente te está esperando. Para escribir a uno, responde a su mensaje.',
+  'tg.which': 'Te espera más de un agente: responde al mensaje del que quieres.\n{list}',
+  'tg.tooOld': 'Llegó con {min} min de retraso, así que no se envió al agente: envíalo de nuevo.',
+  'tg.textOnly': 'A los agentes solo llegan mensajes de texto.',
+  'err.stale': 'Esa pregunta ya no está en la pantalla del agente',
+  'err.useOptions': 'Esta solicitud solo acepta una de sus opciones',
+  'err.answerText': 'Escribe una respuesta',
 }
 
 const STRINGS: Record<Lang, Record<Key, string>> = { en, it, es }

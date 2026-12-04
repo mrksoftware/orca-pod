@@ -102,6 +102,9 @@ declare module 'orca' {
     'pod.refresh': { output: PodState }
     'pod.add': { input: { title: string; agent?: string; targetId: string }; output: PodState }
     'pod.reply': { input: { id: string; text: string }; output: PodState }
+    /** Answers an agent: option `option` of the choice on its screen, or `text`. With `sig`, only
+     *  if that choice is still the one on screen. */
+    'pod.answer': { input: { id: string; option?: number; text?: string; sig?: string }; output: { said: string; state: PodState } }
     'pod.retry': { input: { id: string }; output: PodState }
     'pod.open': { input: { id: string }; output: { focused: boolean } }
     'pod.log': { input: { id: string; lines?: number }; output: { lines: string[] } }

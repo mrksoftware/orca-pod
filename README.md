@@ -82,6 +82,20 @@ another chat, disconnect and connect again. Pod binds a chat only while none is 
 who finds your bot cannot take the alerts over. Messages go out from your computer: Orca must be
 running and the Mac awake.
 
+### Answering from Telegram
+
+Each alert says which agent, folder and branch it comes from, the task, your last request and,
+when the agent shows a choice, the question with its numbered options.
+
+- **Buttons**: tap an option and Pod presses that number in the agent's terminal. The button
+  turns into ✅ with what was sent.
+- **Reply** to an alert (or just write, when only one agent is waiting) to send free text: into a
+  question's "Type something" field, or as a new message when the agent asks nothing.
+- Pod checks that the agent still shows the same question before it answers; if the screen moved
+  on, it says so and sends the current one. Free text is refused on permission prompts (use the
+  buttons), messages older than 10 minutes are ignored, and only the bound chat is heard.
+- If the agent shows another question after your answer, a new alert follows.
+
 ## How it works
 
 | Part | Files | |
@@ -102,6 +116,8 @@ orca plugin dev watch . --json       # load this folder into Orca and reload on 
 ## Known limits
 
 - Dictation uses the frame's Web Speech API, which may be unavailable inside Orca; type instead.
+- Telegram answers are tested with Claude Code's questions and permission prompts; multi-select
+  questions and other agents' prompts may not be read.
 - Pod cannot read or answer an agent that runs as a **chat** (not a terminal) unless it is a bot:
   click its card to open it in Orca.
 - Usage-limit detection reads the agent's own messages ("usage limit reached", "resets 7pm").

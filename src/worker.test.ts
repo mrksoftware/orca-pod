@@ -1,7 +1,7 @@
 // Runs src/worker.ts's activate(orca) over a mock Orca host.
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
-import { findStart, looksLikeToken } from './telegram'
+import { findStart, looksLikeToken, type TgUpdate } from './telegram'
 import { parseMenu } from './menu'
 import { claudeProjectDir, cleanLines, columnFor, describeTool, detectLimit, nextCron, nextWake, parseReset, scheduleLines, tailLines, turnEnded, readActivity, readSubagents, sessionDirFor, setOrcaRunner, setTelegramApi, slug, tabTitle } from './worker'
 
@@ -724,26 +724,34 @@ test('a failed launch waits for you and can be retried', async () => {
 
 const TOKEN = '123456789:AAbbccddeeffgghhiijjkkllmmnnooppqqr'
 /** A fake Bot API: records what Pod sends; `updates` is what getUpdates answers. */
-function fakeTelegram(opts: { updates?: unknown[]; fail?: boolean } = {}) {
+function fakeTelegram(opts: { updates?: TgUpdate[]; fail?: boolean } = {}) {
   const calls: { method: string; params: Record<string, unknown> }[] = []
+  // what getUpdates hands out: those at or after the offset asked for
+  const queue: TgUpdate[] = [...(opts.updates ?? [])]
+  let mid = 100
   setTelegramApi(async (token, method, params = {}) => {
     assert.equal(token, TOKEN)
-    calls.push({ method, params })
+    if (method !== 'getUpdates') calls.push({ method, params })
     if (opts.fail && method === 'sendMessage') throw new Error('Forbidden: bot was blocked by the user')
     if (method === 'getMe') return { id: 1, is_bot: true, username: 'pod_test_bot' }
-    if (method === 'getUpdates') return params.offset ? [] : (opts.updates ?? [])
-    return { message_id: calls.length }
+    if (method === 'getUpdates') return queue.filter((u) => u.update_id >= Number(params.offset ?? 0))
+    if (method === 'sendMessage') return { message_id: ++mid }
+    return true
   })
-  return { calls, sent: () => calls.filter((c) => c.method === 'sendMessage') }
+  return {
+    calls,
+    sent: () => calls.filter((c) => c.method === 'sendMessage'),
+    push: (u: TgUpdate) => queue.push(u),
+  }
 }
-const START = { update_id: 41, message: { text: '/start', chat: { id: 777, type: 'private', first_name: 'Mirko' } } }
+const START: TgUpdate = { update_id: 41, message: { message_id: 1, text: '/start', chat: { id: 777, type: 'private', first_name: 'Mirko' } } }
 
 test('telegram helpers: token shape and the /start that binds a chat', () => {
   assert.equal(looksLikeToken(TOKEN), true)
   assert.equal(looksLikeToken('123:abc'), false)
   assert.equal(looksLikeToken('https://t.me/pod_test_bot'), false)
-  const group = { update_id: 1, message: { text: '/start', chat: { id: -5, type: 'group' } } }
-  const hello = { update_id: 2, message: { text: 'ciao', chat: { id: 9, type: 'private' } } }
+  const group: TgUpdate = { update_id: 1, message: { message_id: 2, text: '/start', chat: { id: -5, type: 'group' } } }
+  const hello: TgUpdate = { update_id: 2, message: { message_id: 3, text: 'ciao', chat: { id: 9, type: 'private' } } }
   assert.equal(findStart([group, hello]), null)
   assert.deepEqual(findStart([START, group]), { id: 777, name: 'Mirko' })
 })
@@ -778,7 +786,7 @@ test('telegram: an agent waiting for you is sent once to the bound chat; done on
     assert.equal(tg.sent().length, 1)
     const m = tg.sent()[0].params
     assert.equal(m.chat_id, 777)
-    assert.match(String(m.text), /^🙋 Waiting for you · Claude\n📁 api · pod-fix-login-page-\w+\n📝 Fix the login page\n\nLeggo src\/orders\.ts$/)
+    assert.match(String(m.text), /^🙋 Waiting for you · Claude\n📁 api · pod-fix-login-page-\w+\n📝 Fix the login page\n\nLeggo src\/orders\.ts\n\n👉 Reply to this message to write to the agent\.$/)
 
     await w.request('pod.reply', { id: (await w.request('pod.state')).tasks[0].id, text: 'yes' })
     await w.emit('agent.status.changed', blocked('done'))
@@ -890,9 +898,108 @@ test('telegram: the alert names the folder and carries the question with its opt
     await settle()
     const text = String(tg.sent()[0].params.text)
     assert.match(text, /\n {4}\/Users\/me\/repos\/api-x\n📝 Write the date\n/)
-    assert.match(text, /\n\nBash command\nWrite current date into the scratchpad test file\ndate > \/private\/tmp\/claude-501\/s\/767756181882\/scratchpad\/pod-perm-test\.txt\nDo you want to proceed\?\n\n1\. Yes\n2\. Yes, and always allow access to \/private\/tmp\/claude-501\/s\/767756181882\/scratchpad from this project\n3\. .*\n4\. No$/)
+    assert.match(text, /\n\nBash command\nWrite current date into the scratchpad test file\ndate > \/private\/tmp\/claude-501\/s\/767756181882\/scratchpad\/pod-perm-test\.txt\nDo you want to proceed\?\n\n1\. Yes\n2\. Yes, and always allow access to \/private\/tmp\/claude-501\/s\/767756181882\/scratchpad from this project\n3\. .*\n4\. No\n\n👉 Tap an option\.$/)
     await w.deactivate()
   } finally {
     setTelegramApi(null)
+  }
+})
+
+const now = () => Math.floor(Date.now() / 1000)
+/** Polls until `cond` holds (the listener runs on its own), at most ~6 s. */
+async function until(cond: () => boolean): Promise<void> {
+  for (let i = 0; i < 60 && !cond(); i++) await new Promise((r) => setTimeout(r, 100))
+}
+
+test("telegram: a button picks that option on the agent's screen, and the button says so", async () => {
+  const tg = fakeTelegram()
+  try {
+    const h = host({ 'terminal.read': { lines: QUESTION_SCREEN, truncated: false } }, 1, BOUND)
+    const w = await mountWorker(main, { host: h })
+    await w.request('pod.add', { title: 'Pick a color', targetId: 'p:p1' })
+    await settle()
+    await w.emit('agent.status.changed', blocked())
+    await settle()
+    const alert = tg.sent()[0]
+    assert.match(String(alert.params.text), /\n1\. Red\n {4}Warm, bold and energetic\.\n2\. Green[\s\S]*\n\n👉 Tap an option, or reply to this message to type your own answer\.$/)
+    const kb = (alert.params.reply_markup as { inline_keyboard: { text: string; callback_data: string }[][] }).inline_keyboard
+    assert.deepEqual(kb.map((r) => r[0].text), ['1. Red', '2. Green', '3. Blue', '5. Chat about this'])
+
+    tg.push({ update_id: 50, callback_query: { id: 'cb1', data: 'o:2', from: { id: 777 }, message: { message_id: 101, chat: { id: 777 } } } })
+    await until(() => tg.calls.some((c) => c.method === 'editMessageReplyMarkup'))
+    assert.deepEqual(h.callsOf('terminal.sendText').at(-1), { terminalId: 'term1', text: '2', enter: false })
+    assert.equal(tg.calls.find((c) => c.method === 'answerCallbackQuery')?.params.text, '✅ 2. Green')
+    assert.equal(h.data().storage.telegramOffset, 51)
+    const s = await w.request('pod.state')
+    assert.equal(s.tasks[0].last, '› 2. Green')
+    await w.deactivate()
+  } finally {
+    setTelegramApi(null)
+  }
+})
+
+test('telegram: an old button does not answer a newer prompt; strangers are ignored', async () => {
+  const tg = fakeTelegram()
+  let screen = QUESTION_SCREEN
+  try {
+    const h = host({ 'terminal.read': () => ({ lines: screen, truncated: false }) }, 1, BOUND)
+    const w = await mountWorker(main, { host: h })
+    await w.request('pod.add', { title: 'Pick a color', targetId: 'p:p1' })
+    await settle()
+    await w.emit('agent.status.changed', blocked())
+    await settle()
+    // the agent moved on to a permission prompt: "1" there would approve a command
+    screen = PERMISSION_SCREEN
+    tg.push({ update_id: 60, callback_query: { id: 'cbX', data: 'o:1', from: { id: 999 }, message: { message_id: 101, chat: { id: 999 } } } })
+    tg.push({ update_id: 61, message: { message_id: 7, date: now(), text: 'hello', chat: { id: 999, type: 'private' } } })
+    tg.push({ update_id: 62, callback_query: { id: 'cb2', data: 'o:1', from: { id: 777 }, message: { message_id: 101, chat: { id: 777 } } } })
+    await until(() => tg.calls.some((c) => c.method === 'answerCallbackQuery'))
+    await settle()
+    assert.equal(h.callsOf('terminal.sendText').length, 0)
+    const answers = tg.calls.filter((c) => c.method === 'answerCallbackQuery')
+    assert.deepEqual(answers.map((c) => c.params.callback_query_id), ['cb2'])
+    assert.match(String(answers[0].params.text), /no longer on the agent's screen/)
+    // and the prompt on screen now is sent instead
+    await until(() => tg.sent().length === 2)
+    assert.match(String(tg.sent()[1].params.text), /Do you want to proceed\?/)
+    await w.deactivate()
+  } finally {
+    setTelegramApi(null)
+  }
+})
+
+test("telegram: a reply types into the choice's own field, then Enter; a plain message goes to the only agent waiting", async () => {
+  const tg = fakeTelegram()
+  const cli: string[][] = []
+  setOrcaRunner(async (args) => (cli.push(args), {}))
+  let screen = QUESTION_SCREEN
+  try {
+    const h = host({ 'terminal.read': () => ({ lines: screen, truncated: false }) }, 1, BOUND)
+    const w = await mountWorker(main, { host: h })
+    await w.request('pod.add', { title: 'Pick a color', targetId: 'p:p1' })
+    await settle()
+    await w.emit('agent.status.changed', blocked())
+    await settle()
+    tg.push({ update_id: 70, message: { message_id: 8, date: now(), text: 'dark purple', chat: { id: 777, type: 'private' }, reply_to_message: { message_id: 101 } } })
+    await until(() => tg.sent().length === 2)
+    assert.deepEqual(h.callsOf('terminal.sendText').map((c) => (c as { text: string }).text), ['4', 'dark purple'])
+    assert.deepEqual(cli.at(-1), ['terminal', 'send', '--terminal', 'term1', '--text', '', '--enter'])
+    assert.equal(tg.sent()[1].params.text, '✅ Sent to Pick a color')
+
+    // no choice on screen now; the card waits again: a plain message (not a reply) reaches it
+    screen = ['Which branch should I use?', '❯ ', '? for shortcuts']
+    await w.emit('agent.status.changed', blocked('waiting'))
+    await settle()
+    tg.push({ update_id: 71, message: { message_id: 9, date: now(), text: 'use main', chat: { id: 777, type: 'private' } } })
+    await until(() => h.callsOf('terminal.sendText').length === 3)
+    assert.deepEqual(h.callsOf('terminal.sendText').at(-1), { terminalId: 'term1', text: 'use main', enter: true })
+    // too late (the Mac slept): not typed
+    tg.push({ update_id: 72, message: { message_id: 10, date: now() - 3600, text: 'yes', chat: { id: 777, type: 'private' } } })
+    await until(() => tg.sent().some((c: { params: Record<string, unknown> }) => /min late/.test(String(c.params.text))))
+    assert.equal(h.callsOf('terminal.sendText').length, 3)
+    await w.deactivate()
+  } finally {
+    setTelegramApi(null)
+    setOrcaRunner(null)
   }
 })
