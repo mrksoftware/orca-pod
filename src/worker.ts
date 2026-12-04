@@ -11,7 +11,8 @@ import { dirname, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { PodState, SubAgent, Target, Task, TaskState } from './protocol'
 import { LANGS, translator } from './messages'
-import { alertText, findStart, looksLikeToken, tgCall, type TgChat, type TgUpdate } from './telegram'
+import { clip, findStart, looksLikeToken, tgCall, type TgChat, type TgUpdate } from './telegram'
+import { parseMenu, type Menu } from './menu'
 
 export { setTelegramApi } from './telegram'
 
@@ -766,18 +767,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Tells Telegram that a task needs the person (or, if they asked, that it is done). Call it
    *  once the task's question or last line is filled. Fire and forget: never waits the board. */
   function notify(t: Task, kind: AlertKind): void {
-    const head = { waiting: '🙋 ' + tr('tg.waiting'), failed: '⚠️ ' + tr('tg.failed'), limit: '⌛ ' + tr('tg.limit'), done: '✅ ' + tr('tg.done') }[kind]
-    const where = [agentLabel(t.agent), t.bot ?? t.projectName].filter(Boolean).join(' · ')
-    const body = kind === 'done' ? t.last : t.question || t.last || tr('notif.waiting')
-    const text = alertText(head + (where ? ' · ' + where : ''), t.tabTitle || t.title, body)
-    const prev = tgSent.get(t.id)
-    if (prev && prev.sig === text && Date.now() - prev.at < TG_REPEAT_MS) return
-    tgSent.set(t.id, { sig: text, at: Date.now() })
     void (async () => {
       const { telegramEvents } = await settings()
       if (telegramEvents === 'off' || (kind === 'done' && telegramEvents !== 'done')) return
       const token = await orca.secrets.get(TG_TOKEN).catch(() => null)
       if (!token) return
+      const text = await alertMessage(t, kind)
+      const prev = tgSent.get(t.id)
+      if (prev && prev.sig === text && Date.now() - prev.at < TG_REPEAT_MS) return
+      tgSent.set(t.id, { sig: text, at: Date.now() })
       let chat = await boundChat()
       // Not bound yet: the person may already have sent /start to the bot.
       if (!chat && Date.now() - tgBindTried > 60_000) {
@@ -788,6 +786,56 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!chat) return
       await tgCall(token, 'sendMessage', { chat_id: chat.id, text, disable_web_page_preview: true })
     })().catch((e) => orca.log('telegram: ' + errMessage(e)))
+  }
+
+  /** The choice the agent shows in its terminal right now, if any. */
+  async function screenMenu(t: Task): Promise<Menu | null> {
+    if (!t.terminalId || t.bot) return null
+    try {
+      const r = await orca.host.call('terminal.read', { terminalId: t.terminalId, maxLines: 80 })
+      return parseMenu(r.lines)
+    } catch {
+      return null
+    }
+  }
+
+  /** What a Claude session was asked last, read now from its transcript (the card's copy is only
+   *  refreshed while the panel is open). */
+  async function lastRequest(t: Task, path: string | undefined): Promise<string | undefined> {
+    if (t.agent !== 'claude' || !path) return undefined
+    try {
+      const dir = await sessionDirFor(claudeProjectDir(path), t.sessionId, !t.terminalId)
+      return dir ? (await readActivity(dir + '.jsonl', DEEP_TAIL_BYTES))?.prompt : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /** The Telegram text for a task: what happened, where (project, branch, folder), the task and
+   *  its last request, then what the agent asks with its numbered options. */
+  async function alertMessage(t: Task, kind: AlertKind): Promise<string> {
+    const head = { waiting: '🙋 ' + tr('tg.waiting'), failed: '⚠️ ' + tr('tg.failed'), limit: '⌛ ' + tr('tg.limit'), done: '✅ ' + tr('tg.done') }[kind]
+    const out = [head + ' · ' + agentLabel(t.agent)]
+    const w = t.workspaceId ? (await workspaces()).get(t.workspaceId) : undefined
+    if (t.bot) out.push('🤖 ' + t.bot)
+    else {
+      const branch = t.branch || w?.branch?.replace(/^refs\/heads\//, '')
+      out.push('📁 ' + [t.projectName || w?.name, branch].filter(Boolean).join(' · '))
+      if (w?.path) out.push('    ' + w.path.replace(homedir(), '~'))
+    }
+    const title = t.tabTitle || t.title
+    out.push('📝 ' + title)
+    const prompt = (await lastRequest(t, w?.path)) ?? t.prompt
+    if (prompt && prompt.trim() !== title.trim()) out.push('💬 ' + oneLine(prompt, 400))
+    const menu = kind === 'waiting' ? await screenMenu(t) : null
+    if (menu) {
+      out.push('', ...menu.context, '')
+      for (const o of menu.options) out.push(o.n + '. ' + o.text.split('\n').join('\n    '))
+    } else {
+      const body = (kind === 'done' ? t.last : t.question || t.last || tr('notif.waiting'))?.trim()
+      if (body) out.push('', body)
+    }
+    return clip(out.join('\n'))
   }
 
   function desktop(body: string): Promise<unknown> {
@@ -1853,6 +1901,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   orca.commands.register('pod.telegramConnect', () => connectTelegram())
+  // What Telegram would get for a task now, without sending it (for checking from the CLI).
+  orca.panels.handle('pod.alertPreview', async (input) => {
+    await ready
+    const id = input && typeof input === 'object' && !Array.isArray(input) ? input.id : undefined
+    const t = tasks.find((x) => x.id === id)
+    return { text: t ? await alertMessage(t, t.state === 'waiting' ? 'waiting' : 'done') : null }
+  })
   // The same from `orca plugin dev request <dir> pod.telegramConnect --data '{"token":"…"}'`,
   // for setting Pod up when Settings are out of reach.
   orca.panels.handle('pod.telegramConnect', async (input) => {

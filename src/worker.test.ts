@@ -2,6 +2,7 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 import { findStart, looksLikeToken } from './telegram'
+import { parseMenu } from './menu'
 import { claudeProjectDir, cleanLines, columnFor, describeTool, detectLimit, nextCron, nextWake, parseReset, scheduleLines, tailLines, turnEnded, readActivity, readSubagents, sessionDirFor, setOrcaRunner, setTelegramApi, slug, tabTitle } from './worker'
 
 // launches run in the background (void launch): give them time to finish, also on a busy machine
@@ -777,7 +778,7 @@ test('telegram: an agent waiting for you is sent once to the bound chat; done on
     assert.equal(tg.sent().length, 1)
     const m = tg.sent()[0].params
     assert.equal(m.chat_id, 777)
-    assert.match(String(m.text), /^🙋 Waiting for you · Claude · api\nFix the login page\n\nLeggo src\/orders\.ts$/)
+    assert.match(String(m.text), /^🙋 Waiting for you · Claude\n📁 api · pod-fix-login-page-\w+\n📝 Fix the login page\n\nLeggo src\/orders\.ts$/)
 
     await w.request('pod.reply', { id: (await w.request('pod.state')).tasks[0].id, text: 'yes' })
     await w.emit('agent.status.changed', blocked('done'))
@@ -792,7 +793,7 @@ test('telegram: an agent waiting for you is sent once to the bound chat; done on
     await w2.emit('agent.status.changed', blocked('done'))
     await settle()
     assert.equal(tg.sent().length, 2)
-    assert.match(String(tg.sent()[1].params.text), /^✅ Done · Claude · api\nSecond/)
+    assert.match(String(tg.sent()[1].params.text), /^✅ Done · Claude\n📁 api · pod-second-\w+\n📝 Second/)
     await w2.deactivate()
   } finally {
     setTelegramApi(null)
@@ -852,6 +853,45 @@ test('telegram: connect explains what to do when the token is wrong or /start is
     assert.match(String(await w2.command('pod.telegramConnect')), /open t\.me\/pod_test_bot in Telegram and press Start/)
     assert.equal(h.data().secrets.telegramToken, TOKEN)
     await w2.deactivate()
+  } finally {
+    setTelegramApi(null)
+  }
+})
+
+// What Claude Code shows, as the plugin reads it (a 47-column pane, wrapped).
+const RULE = '─'.repeat(47)
+const DASH = '╌'.repeat(47)
+const PERMISSION_SCREEN = ['  file', RULE, ' Bash command', ' Write current date into the scratchpad test', ' file', DASH, ' date > /private/tmp/claude-501/s/767756181882', ' /scratchpad/pod-perm-test.txt', DASH, ' Do you want to proceed?', ' ❯ 1. Yes', '   2. Yes, and always allow access to', '      /private/tmp/claude-501/s/767756181882/s', '      cratchpad from this project', '   3. Yes, and switch to auto mode · auto mode', '      handles these prompts for you', '   4. No', ' Esc to cancel · Tab to amend']
+const QUESTION_SCREEN = ['❯ TEST: ask me a color', RULE, ' ☐ Color', 'Which color do you prefer?', '❯ 1. Red', '     Warm, bold and energetic.', '  2. Green', '     Calm, natural and fresh.', '  3. Blue', '     Cool, steady and trustworthy.', '  4. Type something.', RULE, '  5. Chat about this', 'Enter to select · ↑/↓ to navigate · ctrl+g to', 'edit in Vim · Esc to cancel']
+
+test('reads a permission prompt from a narrow screen, joining wrapped lines and cut paths', () => {
+  const m = parseMenu(PERMISSION_SCREEN)
+  assert.deepEqual(m?.context, ['Bash command', 'Write current date into the scratchpad test file', 'date > /private/tmp/claude-501/s/767756181882/scratchpad/pod-perm-test.txt', 'Do you want to proceed?'])
+  assert.deepEqual(m?.options.map((o) => o.text), ['Yes', 'Yes, and always allow access to /private/tmp/claude-501/s/767756181882/scratchpad from this project', 'Yes, and switch to auto mode · auto mode handles these prompts for you', 'No'])
+})
+
+test("reads Claude's question with its options, descriptions and the type-your-own one", () => {
+  const m = parseMenu(QUESTION_SCREEN)
+  assert.deepEqual(m?.context, ['☐ Color', 'Which color do you prefer?'])
+  assert.deepEqual(m?.options.map((o) => [o.n, o.label, o.input]), [[1, 'Red', false], [2, 'Green', false], [3, 'Blue', false], [4, 'Type something.', true], [5, 'Chat about this', false]])
+  assert.equal(m?.options[0].text, 'Red\nWarm, bold and energetic.')
+  assert.equal(parseMenu(['some output', '❯ ', '? for shortcuts']), null)
+  assert.equal(parseMenu(['1. first', '2. second', 'plain text after a list']), null)
+})
+
+test('telegram: the alert names the folder and carries the question with its options', async () => {
+  const tg = fakeTelegram()
+  try {
+    const h = host({ 'terminal.read': { lines: PERMISSION_SCREEN, truncated: false }, 'workspace.list': { workspaces: [{ id: 'ws1', kind: 'worktree', name: 'pod-x', project: 'api', projectId: 'p1', path: '/Users/me/repos/api-x', branch: 'refs/heads/pod-x', hostId: 'local' }], truncated: false } }, 1, BOUND)
+    const w = await mountWorker(main, { host: h })
+    await w.request('pod.add', { title: 'Write the date', targetId: 'p:p1' })
+    await settle()
+    await w.emit('agent.status.changed', blocked())
+    await settle()
+    const text = String(tg.sent()[0].params.text)
+    assert.match(text, /\n {4}\/Users\/me\/repos\/api-x\n📝 Write the date\n/)
+    assert.match(text, /\n\nBash command\nWrite current date into the scratchpad test file\ndate > \/private\/tmp\/claude-501\/s\/767756181882\/scratchpad\/pod-perm-test\.txt\nDo you want to proceed\?\n\n1\. Yes\n2\. Yes, and always allow access to \/private\/tmp\/claude-501\/s\/767756181882\/scratchpad from this project\n3\. .*\n4\. No$/)
+    await w.deactivate()
   } finally {
     setTelegramApi(null)
   }

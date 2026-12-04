@@ -51,11 +51,9 @@ export function findStart(updates: TgUpdate[]): TgChat | null {
   return null
 }
 
-/** A plain-text message (no parse mode: titles and questions are free text). */
-export function alertText(head: string, title: string, body?: string): string {
-  const b = (body ?? '').trim()
-  const text = head + '\n' + title.trim() + (b ? '\n\n' + b : '')
-  return text.length > MAX_TEXT ? text.slice(0, MAX_TEXT - 1) + '…' : text
+/** Cuts a plain-text message to fit (no parse mode: titles and questions are free text). */
+export function clip(text: string, max = MAX_TEXT): string {
+  return text.length > max ? text.slice(0, max - 1) + '…' : text
 }
 
 /** Looks like a Bot API token (`<digits>:<35 chars>`). */
