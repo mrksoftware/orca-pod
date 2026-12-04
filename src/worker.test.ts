@@ -1,15 +1,18 @@
 // Runs src/worker.ts's activate(orca) over a mock Orca host.
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
-import { claudeProjectDir, cleanLines, columnFor, describeTool, detectLimit, nextCron, nextWake, parseReset, scheduleLines, tailLines, turnEnded, readActivity, readSubagents, sessionDirFor, setOrcaRunner, slug, tabTitle } from './worker'
+import { findStart, looksLikeToken } from './telegram'
+import { claudeProjectDir, cleanLines, columnFor, describeTool, detectLimit, nextCron, nextWake, parseReset, scheduleLines, tailLines, turnEnded, readActivity, readSubagents, sessionDirFor, setOrcaRunner, setTelegramApi, slug, tabTitle } from './worker'
 
 // launches run in the background (void launch): give them time to finish, also on a busy machine
 const settle = () => new Promise((r) => setTimeout(r, 150))
 
-function host(extra: Record<string, unknown> = {}, maxParallel = 1) {
+function host(extra: Record<string, unknown> = {}, maxParallel = 1, data: { settings?: Record<string, string | number | boolean>; secrets?: Record<string, string>; storage?: Record<string, never> } = {}) {
   let n = 0
   return mockHost({
-    settings: { defaultAgent: 'claude', maxParallel, doneVisible: 6 },
+    settings: { defaultAgent: 'claude', maxParallel, doneVisible: 6, ...data.settings },
+    ...(data.secrets ? { secrets: data.secrets } : {}),
+    ...(data.storage ? { storage: data.storage } : {}),
     results: {
       'project.list': { projects: [{ id: 'p1', name: 'api', kind: 'git', hostId: 'local', path: 'D:/api' }], truncated: false },
       'workspace.create': () => { n += 1; return { workspaceId: 'ws' + n, terminalId: 'term' + n } },
@@ -716,4 +719,140 @@ test('a failed launch waits for you and can be retried', async () => {
   assert.equal(s.tasks[0].state, 'running')
   assert.equal(s.tasks[0].error, undefined)
   await w.deactivate()
+})
+
+const TOKEN = '123456789:AAbbccddeeffgghhiijjkkllmmnnooppqqr'
+/** A fake Bot API: records what Pod sends; `updates` is what getUpdates answers. */
+function fakeTelegram(opts: { updates?: unknown[]; fail?: boolean } = {}) {
+  const calls: { method: string; params: Record<string, unknown> }[] = []
+  setTelegramApi(async (token, method, params = {}) => {
+    assert.equal(token, TOKEN)
+    calls.push({ method, params })
+    if (opts.fail && method === 'sendMessage') throw new Error('Forbidden: bot was blocked by the user')
+    if (method === 'getMe') return { id: 1, is_bot: true, username: 'pod_test_bot' }
+    if (method === 'getUpdates') return params.offset ? [] : (opts.updates ?? [])
+    return { message_id: calls.length }
+  })
+  return { calls, sent: () => calls.filter((c) => c.method === 'sendMessage') }
+}
+const START = { update_id: 41, message: { text: '/start', chat: { id: 777, type: 'private', first_name: 'Mirko' } } }
+
+test('telegram helpers: token shape and the /start that binds a chat', () => {
+  assert.equal(looksLikeToken(TOKEN), true)
+  assert.equal(looksLikeToken('123:abc'), false)
+  assert.equal(looksLikeToken('https://t.me/pod_test_bot'), false)
+  const group = { update_id: 1, message: { text: '/start', chat: { id: -5, type: 'group' } } }
+  const hello = { update_id: 2, message: { text: 'ciao', chat: { id: 9, type: 'private' } } }
+  assert.equal(findStart([group, hello]), null)
+  assert.deepEqual(findStart([START, group]), { id: 777, name: 'Mirko' })
+})
+
+const BOUND = { secrets: { telegramToken: TOKEN }, storage: { telegramChat: { id: 777, name: 'Mirko' } as never } }
+const blocked = (state = 'blocked') => ({ workspaceId: 'ws1', paneKey: 'a:b', terminalId: 'term1', state, receivedAt: Date.now() }) as never
+
+test('telegram: nothing is sent while no bot is connected', async () => {
+  const tg = fakeTelegram({ updates: [START] })
+  try {
+    const w = await mountWorker(main, { host: host() })
+    await w.request('pod.add', { title: 'primo', targetId: 'p:p1' })
+    await settle()
+    await w.emit('agent.status.changed', blocked())
+    await settle()
+    assert.equal(tg.calls.length, 0)
+    await w.deactivate()
+  } finally {
+    setTelegramApi(null)
+  }
+})
+
+test('telegram: an agent waiting for you is sent once to the bound chat; done only if asked', async () => {
+  const tg = fakeTelegram()
+  try {
+    const w = await mountWorker(main, { host: host({}, 1, BOUND) })
+    await w.request('pod.add', { title: 'Fix the login page', targetId: 'p:p1' })
+    await settle()
+    await w.emit('agent.status.changed', blocked())
+    await w.emit('agent.status.changed', blocked('waiting'))
+    await settle()
+    assert.equal(tg.sent().length, 1)
+    const m = tg.sent()[0].params
+    assert.equal(m.chat_id, 777)
+    assert.match(String(m.text), /^🙋 Waiting for you · Claude · api\nFix the login page\n\nLeggo src\/orders\.ts$/)
+
+    await w.request('pod.reply', { id: (await w.request('pod.state')).tasks[0].id, text: 'yes' })
+    await w.emit('agent.status.changed', blocked('done'))
+    await settle()
+    assert.equal(tg.sent().length, 1, 'done is not sent by default')
+    await w.deactivate()
+
+    const w2 = await mountWorker(main, { host: host({}, 1, { ...BOUND, settings: { telegramEvents: 'done' } }) })
+    await w2.request('pod.add', { title: 'Second', targetId: 'p:p1' })
+    await settle()
+    await w2.emit('agent.status.changed', blocked('working'))
+    await w2.emit('agent.status.changed', blocked('done'))
+    await settle()
+    assert.equal(tg.sent().length, 2)
+    assert.match(String(tg.sent()[1].params.text), /^✅ Done · Claude · api\nSecond/)
+    await w2.deactivate()
+  } finally {
+    setTelegramApi(null)
+  }
+})
+
+test('telegram: a failing send never changes the board', async () => {
+  const tg = fakeTelegram({ fail: true })
+  try {
+    const w = await mountWorker(main, { host: host({}, 1, BOUND) })
+    await w.request('pod.add', { title: 'primo', targetId: 'p:p1' })
+    await settle()
+    await w.emit('agent.status.changed', blocked())
+    await settle()
+    assert.equal(tg.sent().length, 1)
+    const s = await w.request('pod.state')
+    assert.equal(s.tasks[0].state, 'waiting')
+    await w.deactivate()
+  } finally {
+    setTelegramApi(null)
+  }
+})
+
+test('telegram: connect moves the pasted token into secrets, binds the /start chat, says hello', async () => {
+  const tg = fakeTelegram({ updates: [START] })
+  try {
+    const h = host({}, 1, { settings: { telegramToken: '  ' + TOKEN + ' ' } })
+    const w = await mountWorker(main, { host: h })
+    const r = await w.command('pod.telegramConnect')
+    assert.equal(r, 'Telegram connected: Pod writes to Mirko')
+    assert.equal(h.data().secrets.telegramToken, TOKEN)
+    assert.equal(h.data().settings.telegramToken, '')
+    assert.deepEqual(h.data().storage.telegramChat, { id: 777, name: 'Mirko' })
+    assert.equal(tg.sent()[0].params.chat_id, 777)
+    // run again: a test message to the same chat, no rebinding
+    assert.equal(await w.command('pod.telegramConnect'), 'Telegram is connected to Mirko: test message sent')
+    assert.equal(tg.sent().length, 2)
+    assert.equal(await w.command('pod.telegramDisconnect'), 'Telegram disconnected: token and chat forgotten')
+    assert.equal(h.data().secrets.telegramToken, undefined)
+    await w.deactivate()
+  } finally {
+    setTelegramApi(null)
+  }
+})
+
+test('telegram: connect explains what to do when the token is wrong or /start is missing', async () => {
+  fakeTelegram()
+  try {
+    const bad = host({}, 1, { settings: { telegramToken: 'https://t.me/pod_test_bot' } })
+    const w = await mountWorker(main, { host: bad })
+    assert.match(String(await w.command('pod.telegramConnect')), /^That is not a Telegram bot token/)
+    assert.equal(bad.data().settings.telegramToken, 'https://t.me/pod_test_bot', 'a wrong value stays to be fixed')
+    await w.deactivate()
+
+    const h = host({}, 1, { settings: { telegramToken: TOKEN } })
+    const w2 = await mountWorker(main, { host: h })
+    assert.match(String(await w2.command('pod.telegramConnect')), /open t\.me\/pod_test_bot in Telegram and press Start/)
+    assert.equal(h.data().secrets.telegramToken, TOKEN)
+    await w2.deactivate()
+  } finally {
+    setTelegramApi(null)
+  }
 })

@@ -27,6 +27,9 @@ fly between columns as the agents work.
 - **Loops and schedules wait in Queued.** A Claude session that stops with a wake-up scheduled
   (`/loop`, a cron job) goes back to *Queued* with the next run and a countdown; enabled Orca
   automations wait there too, with their next run.
+- **Telegram, for when you are away.** Connect your own Telegram bot and Pod writes to you there
+  when an agent asks a question or a permission, a launch fails or a usage limit stops it (and, if
+  you want, when one finishes). See [Telegram](#telegram).
 - **Answer without leaving the board.** Ctrl+Click a card for its detail: the agent's question,
   a reply box (Enter sends, Shift+Enter for a new line), the timeline and the live terminal.
   A plain click takes you to the agent in Orca.
@@ -51,7 +54,8 @@ orca plugin install mrksoftware/orca-pod
 
 Pod runs code, so Orca asks you to approve what it may do: read your projects, workspaces,
 terminals and automations; create worktrees and start agents; type your replies into an agent's
-terminal; open workspaces and terminals; show notifications; keep its own storage and settings.
+terminal; open workspaces and terminals; show notifications; keep its own storage, settings and
+encrypted secrets (the Telegram bot token).
 It also reads Claude Code's transcripts under `~/.claude/projects` (read only) for titles,
 current actions, sub-agents and scheduled wake-ups. To reach a bot's
 chat it runs the `orca` CLI, from a quiet terminal titled "Pod" that it opens once in that bot's
@@ -60,13 +64,29 @@ workspace (Orca only accepts mail from a terminal).
 ## Settings
 
 Settings → Plugins → Pod: language, default agent, agents in parallel (0 = no limit), whether to
-show agents opened in Orca, how many done tasks stay on the board.
+show agents opened in Orca, how many done tasks stay on the board, Telegram bot token and alerts.
+
+## Telegram
+
+1. In Telegram, open **@BotFather**, send `/newbot`, pick a name and a username ending in `bot`.
+   BotFather answers with a token like `123456789:AAH…`.
+2. Open your new bot (the `t.me/<username>` link BotFather gives you) and press **Start**.
+3. In Orca: Settings → Plugins → Pod → **Telegram bot token**, paste the token. Pod checks it with
+   Telegram, moves it into its encrypted store (the OS key store) and empties the field.
+4. Run **Pod: connect Telegram** from Orca's command palette. Pod binds the chat that pressed
+   Start and says hello there. Run it again any time for a test message.
+
+**Telegram alerts** chooses what you get: when an agent needs you (default), also when one
+finishes, or nothing. **Pod: disconnect Telegram** forgets the token and the chat; to move to
+another chat, disconnect and connect again. Pod binds a chat only while none is bound, so someone
+who finds your bot cannot take the alerts over. Messages go out from your computer: Orca must be
+running and the Mac awake.
 
 ## How it works
 
 | Part | Files | |
 | --- | --- | --- |
-| Worker | `src/worker.ts`, `src/messages.ts` | Keeps the queue in plugin storage, launches agents, follows `agent.status.changed`, reads replies with `orca agent list`, mails bots, updates the status bar |
+| Worker | `src/worker.ts`, `src/messages.ts`, `src/telegram.ts` | Keeps the queue in plugin storage, launches agents, follows `agent.status.changed`, reads replies with `orca agent list`, mails bots, updates the status bar |
 | Panel | `src/panel.html`, `panel.css`, `panel.js`, `i18n.js` | The animated board (FLIP moves, pipes, counters), composer with dictation, detail tabs |
 | Contract | `src/protocol.ts` | Types of the panel ↔ worker requests |
 

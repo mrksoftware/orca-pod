@@ -24,6 +24,7 @@ declare module 'node:fs/promises' {
   export function stat(path: string): Promise<{ mtimeMs: number; isDirectory(): boolean }>
   export function mkdtemp(prefix: string): Promise<string>
   export function writeFile(path: string, data: string, encoding?: 'utf8'): Promise<void>
+  export function appendFile(path: string, data: string, encoding?: 'utf8'): Promise<void>
   export function mkdir(path: string, opts?: { recursive?: boolean }): Promise<string | undefined>
   export function utimes(path: string, atime: Date, mtime: Date): Promise<void>
   export function rm(path: string, opts: { recursive?: boolean; force?: boolean }): Promise<void>

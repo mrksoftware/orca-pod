@@ -11,6 +11,9 @@ import { dirname, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { PodState, SubAgent, Target, Task, TaskState } from './protocol'
 import { LANGS, translator } from './messages'
+import { alertText, findStart, looksLikeToken, tgCall, type TgChat, type TgUpdate } from './telegram'
+
+export { setTelegramApi } from './telegram'
 
 type Wake = { at: number; kind: 'loop' | 'cron'; label: string }
 
@@ -97,6 +100,14 @@ const REPLIES_EVERY_MS = 8_000
 /** Bot workspace id -> the "Pod" terminal that sends its mail. */
 const MAILBOXES = 'mailboxes'
 const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex' }
+/** Telegram: the bot token (in secrets), the bound chat (in storage). */
+const TG_TOKEN = 'telegramToken'
+const TG_CHAT = 'telegramChat'
+/** The same message for the same task is not sent again within this time. */
+const TG_REPEAT_MS = 2 * 60_000
+/** An agent adopted already waiting is announced only if it started waiting this recently. */
+const TG_ADOPT_FRESH_MS = 2 * 60_000
+type AlertKind = 'waiting' | 'failed' | 'limit' | 'done'
 const STOP = new Set(['di', 'a', 'al', 'alla', 'allo', 'su', 'sul', 'sulla', 'in', 'il', 'lo', 'la', 'le', 'i', 'gli', 'del', 'della', 'dei', 'delle', 'per', 'e', 'con', 'da', 'un', 'una', 'nel', 'nella', 'ai', 'agli', 'the', 'to', 'of', 'and'])
 /** An agent found already idle is adopted only if it finished this recently. */
 const RECENT_DONE_MS = 2 * 60 * 60 * 1000
@@ -671,7 +682,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const showOrcaAgents = s.showOrcaAgents !== false
     const language = typeof s.language === 'string' && (LANGS as string[]).includes(s.language) ? s.language : 'en'
     const hiddenLanes = ['claude', 'codex'].filter((a) => s['show' + a.charAt(0).toUpperCase() + a.slice(1) + 'Lane'] === false)
-    return { maxParallel, doneVisible, defaultAgent, showOrcaAgents, language, hiddenLanes }
+    const telegramEvents = s.telegramEvents === 'off' || s.telegramEvents === 'done' ? s.telegramEvents : 'waiting'
+    return { maxParallel, doneVisible, defaultAgent, showOrcaAgents, language, hiddenLanes, telegramEvents }
   }
 
   /** Every place a task can run: Git projects (new worktree), folder projects and bots (their
@@ -745,6 +757,81 @@ export default function activate(orca: OrcaWorkerApi): void {
     t.since = at
     t.timeline.push(note ? { s: state, at, note } : { s: state, at })
     if (state !== 'waiting') t.question = undefined
+  }
+
+  /** Telegram: what was last sent for each task, so a repeated report is not sent twice. */
+  const tgSent = new Map<string, { sig: string; at: number }>()
+  let tgBindTried = 0
+
+  /** Tells Telegram that a task needs the person (or, if they asked, that it is done). Call it
+   *  once the task's question or last line is filled. Fire and forget: never waits the board. */
+  function notify(t: Task, kind: AlertKind): void {
+    const head = { waiting: '🙋 ' + tr('tg.waiting'), failed: '⚠️ ' + tr('tg.failed'), limit: '⌛ ' + tr('tg.limit'), done: '✅ ' + tr('tg.done') }[kind]
+    const where = [agentLabel(t.agent), t.bot ?? t.projectName].filter(Boolean).join(' · ')
+    const body = kind === 'done' ? t.last : t.question || t.last || tr('notif.waiting')
+    const text = alertText(head + (where ? ' · ' + where : ''), t.tabTitle || t.title, body)
+    const prev = tgSent.get(t.id)
+    if (prev && prev.sig === text && Date.now() - prev.at < TG_REPEAT_MS) return
+    tgSent.set(t.id, { sig: text, at: Date.now() })
+    void (async () => {
+      const { telegramEvents } = await settings()
+      if (telegramEvents === 'off' || (kind === 'done' && telegramEvents !== 'done')) return
+      const token = await orca.secrets.get(TG_TOKEN).catch(() => null)
+      if (!token) return
+      let chat = await boundChat()
+      // Not bound yet: the person may already have sent /start to the bot.
+      if (!chat && Date.now() - tgBindTried > 60_000) {
+        tgBindTried = Date.now()
+        chat = await bindChat(token).catch(() => null)
+        if (chat) void desktop(tr('tg.connected', { name: chat.name }))
+      }
+      if (!chat) return
+      await tgCall(token, 'sendMessage', { chat_id: chat.id, text, disable_web_page_preview: true })
+    })().catch((e) => orca.log('telegram: ' + errMessage(e)))
+  }
+
+  function desktop(body: string): Promise<unknown> {
+    return orca.host.call('notifications.show', { title: 'Pod', body }).catch(() => undefined)
+  }
+
+  async function boundChat(): Promise<TgChat | null> {
+    const c = (await orca.storage.get(TG_CHAT)) as TgChat | null
+    return c && typeof c.id === 'number' ? c : null
+  }
+
+  /** Binds the chat that sent /start to the bot, says hello there and marks its updates read.
+   *  Called only while no chat is bound: a bound chat is never replaced on its own. */
+  async function bindChat(token: string): Promise<TgChat | null> {
+    const updates = ((await tgCall(token, 'getUpdates', { allowed_updates: ['message'] })) ?? []) as TgUpdate[]
+    const chat = findStart(updates)
+    if (!chat) return null
+    await orca.storage.set(TG_CHAT, chat)
+    const last = updates[updates.length - 1]?.update_id
+    if (typeof last === 'number') await tgCall(token, 'getUpdates', { offset: last + 1, timeout: 0 }).catch(() => undefined)
+    await tgCall(token, 'sendMessage', { chat_id: chat.id, text: tr('tg.hello') })
+    return chat
+  }
+
+  /** A token pasted in Settings moves into the encrypted secrets and the field is emptied, once
+   *  Telegram accepts it (a half-typed token stays where it is). A new token means a new bot: its
+   *  chat is bound again. null: the field holds nothing. */
+  async function absorbToken(given?: string): Promise<{ ok: true; bot: string } | { ok: false; error: string } | null> {
+    const raw = given ?? (await orca.settings.get(TG_TOKEN))
+    const v = typeof raw === 'string' ? raw.trim() : ''
+    if (!v) return null
+    if (!looksLikeToken(v)) return { ok: false, error: tr('tg.notToken') }
+    let me: { username?: string }
+    try {
+      me = (await tgCall(v, 'getMe')) as { username?: string }
+    } catch (e) {
+      return { ok: false, error: tr('tg.badToken', { e: errMessage(e) }) }
+    }
+    if ((await orca.secrets.get(TG_TOKEN).catch(() => null)) !== v) {
+      await orca.secrets.set(TG_TOKEN, v)
+      await orca.storage.delete(TG_CHAT)
+    }
+    if (given === undefined) await orca.settings.set(TG_TOKEN, '')
+    return { ok: true, bot: me.username ?? '' }
   }
 
   function dismiss(t: Task): void {
@@ -884,6 +971,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!fresh) return false
     move(t, 'queued', tr('note.limit'))
     void orca.host.call('notifications.show', { title: 'Pod: ' + t.title, body: t.question }).catch(() => undefined)
+    notify(t, 'limit')
     return true
   }
 
@@ -1160,6 +1248,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         t.error = errMessage(e)
         move(t, 'waiting', tr('note.failed'))
         t.question = tr('q.failed', { e: t.error })
+        notify(t, 'failed')
         await save()
       })
     }
@@ -1187,6 +1276,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         t.error = errMessage(e)
         move(t, 'waiting', tr('note.failed'))
         t.question = tr('q.failed', { e: t.error })
+        notify(t, 'failed')
         await save()
       })
     }
@@ -1260,6 +1350,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         t.error = errMessage(e)
         move(t, 'waiting', tr('note.failed'))
         t.question = tr('q.failed', { e: t.error })
+        notify(t, 'failed')
         await save()
       })
     }
@@ -1387,6 +1478,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     tasks.push(t)
     await captureLast(t)
+    // An agent first seen already asking for you (a permission prompt right at its start).
+    if (state === 'waiting' && Date.now() - at < TG_ADOPT_FRESH_MS) notify(t, 'waiting')
     return t
   }
 
@@ -1514,6 +1607,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       void orca.host
         .call('notifications.show', { title: 'Pod: ' + t.title, body: t.question || tr('notif.waiting') })
         .catch(() => undefined)
+      notify(t, 'waiting')
+    } else if (col === 'done' && (prev === 'running' || prev === 'waiting')) {
+      notify(t, 'done')
     }
     return true
   }
@@ -1715,6 +1811,59 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }
     if (key === 'maxParallel') void serial(dispatch)
+    if (key === TG_TOKEN) {
+      void (async () => {
+        // Settings may report every keystroke: only a token Telegram accepts is acted on here;
+        // "Pod: connect Telegram" says what is wrong with one it refuses.
+        const r = await absorbToken()
+        if (!r || !r.ok) return
+        const token = (await orca.secrets.get(TG_TOKEN)) as string
+        const chat = (await boundChat()) ?? (await bindChat(token).catch(() => null))
+        void desktop(chat ? tr('tg.connected', { name: chat.name }) : tr('tg.tokenSaved', { bot: r.bot }))
+      })().catch((e) => orca.log('telegram: ' + errMessage(e)))
+    }
+  })
+
+  /** "Pod: connect Telegram": takes a token pasted in Settings (or given here), binds the chat
+   *  that pressed Start, or sends a test message to the one already bound. */
+  async function connectTelegram(given?: string): Promise<string> {
+    const r = await absorbToken(given)
+    if (r && !r.ok) return r.error
+    const token = await orca.secrets.get(TG_TOKEN)
+    if (!token) return tr('tg.noToken')
+    let bot = r?.ok ? r.bot : ''
+    if (!bot) {
+      try {
+        bot = ((await tgCall(token, 'getMe')) as { username?: string }).username ?? ''
+      } catch (e) {
+        return tr('tg.badToken', { e: errMessage(e) })
+      }
+    }
+    const bound = await boundChat()
+    try {
+      if (bound) {
+        await tgCall(token, 'sendMessage', { chat_id: bound.id, text: tr('tg.test') })
+        return tr('tg.already', { name: bound.name })
+      }
+      const chat = await bindChat(token)
+      return chat ? tr('tg.connected', { name: chat.name }) : tr('tg.sendStart', { bot })
+    } catch (e) {
+      return tr('tg.error', { e: errMessage(e) })
+    }
+  }
+
+  orca.commands.register('pod.telegramConnect', () => connectTelegram())
+  // The same from `orca plugin dev request <dir> pod.telegramConnect --data '{"token":"…"}'`,
+  // for setting Pod up when Settings are out of reach.
+  orca.panels.handle('pod.telegramConnect', async (input) => {
+    const token = input && typeof input === 'object' && !Array.isArray(input) && typeof input.token === 'string' ? input.token : undefined
+    return { message: await connectTelegram(token) }
+  })
+
+  orca.commands.register('pod.telegramDisconnect', async () => {
+    await orca.secrets.delete(TG_TOKEN).catch(() => undefined)
+    await orca.storage.delete(TG_CHAT)
+    return tr('tg.disconnected')
   })
 
   orca.panels.handle('pod.clearDone', (input) =>
