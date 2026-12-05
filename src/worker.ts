@@ -696,10 +696,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     const doneVisible = typeof s.doneVisible === 'number' ? s.doneVisible : 6
     const defaultAgent = typeof s.defaultAgent === 'string' ? s.defaultAgent : 'claude'
     const showOrcaAgents = s.showOrcaAgents !== false
+    const showComposer = s.showComposer === true
     const language = typeof s.language === 'string' && (LANGS as string[]).includes(s.language) ? s.language : 'en'
     const hiddenLanes = ['claude', 'codex'].filter((a) => s['show' + a.charAt(0).toUpperCase() + a.slice(1) + 'Lane'] === false)
     const telegramEvents = s.telegramEvents === 'off' || s.telegramEvents === 'done' ? s.telegramEvents : 'waiting'
-    return { maxParallel, doneVisible, defaultAgent, showOrcaAgents, language, hiddenLanes, telegramEvents }
+    return { maxParallel, doneVisible, defaultAgent, showOrcaAgents, showComposer, language, hiddenLanes, telegramEvents }
   }
 
   /** Every place a task can run: Git projects (new worktree), folder projects and bots (their
@@ -764,6 +765,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       language: s.language,
       hiddenLanes: [...new Set([...s.hiddenLanes, ...(inst ? ['claude', 'codex'].filter((a) => !inst.has(a)) : [])])],
       agents: inst ? ['claude', 'codex'].filter((a) => inst.has(a)) : null,
+      showComposer: s.showComposer,
     }
   }
 
@@ -1071,16 +1073,16 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** Every agent's last reply, by Orca session id, from `orca agent list` (one CLI call for all
    *  agents, chats and terminals alike), cached for REPLIES_EVERY_MS. */
-  type SessionInfo = { text: string; at: number; state: AgentState | null; title: string }
+  type SessionInfo = { text: string; at: number; state: AgentState | null; title: string; agent: string }
   let sessions = new Map<string, SessionInfo>()
   let repliesAt = 0
   async function sessionInfo(force = false): Promise<Map<string, SessionInfo>> {
     if (!force && Date.now() - repliesAt < REPLIES_EVERY_MS) return sessions
     repliesAt = Date.now()
-    const r = (await runOrca(['agent', 'list']).catch(() => null)) as { agents?: { orcaSessionId: string; state?: AgentState; title?: string | null; lastAssistantMessage?: string | null; updatedAt?: number }[] } | null
+    const r = (await runOrca(['agent', 'list']).catch(() => null)) as { agents?: { orcaSessionId: string; agent?: string | null; state?: AgentState; title?: string | null; lastAssistantMessage?: string | null; updatedAt?: number }[] } | null
     if (r?.agents) {
       sessions = new Map(
-        r.agents.map((a) => [a.orcaSessionId, { text: String(a.lastAssistantMessage ?? '').replace(/\s+/g, ' ').trim(), at: a.updatedAt ?? 0, state: a.state ?? null, title: String(a.title ?? '') }])
+        r.agents.map((a) => [a.orcaSessionId, { text: String(a.lastAssistantMessage ?? '').replace(/\s+/g, ' ').trim(), at: a.updatedAt ?? 0, state: a.state ?? null, title: String(a.title ?? ''), agent: String(a.agent ?? '').toLowerCase() }])
       )
     }
     return sessions
@@ -1216,6 +1218,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     const byWorkspace = new Map<string, Map<string, string>>()
     const sess = await sessionInfo()
     for (const t of tasks) {
+      // A card adopted before Orca knew which agent it was ("Others"): take it from Orca's list.
+      const named = t.agent === 'agent' ? sess.get(orcaKey(t) ?? '')?.agent : ''
+      if (named && named !== 'agent') {
+        t.agent = named
+        changed = true
+      }
       let title: string | undefined
       if (t.terminalId && t.workspaceId) {
         if (!byWorkspace.has(t.workspaceId)) {
@@ -1637,7 +1645,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (dismissed[k] && dismissed[k] >= at) return null
     if (a.state === 'done' && !fromEvent && Date.now() - at > RECENT_DONE_MS) return null
     const state = columnFor(a.state)
-    const agent = (a.agent || 'agent').toLowerCase()
+    const orcaSessionId = await orcaIdFor(a.sessionId)
+    // The event's own row may not name the agent yet (a session just restored): Orca's list does.
+    const agent = (a.agent || (orcaSessionId ? (await sessionInfo()).get(orcaSessionId)?.agent : '') || 'agent').toLowerCase()
     const t: Task = {
       id: 'o' + newId().slice(1),
       source: 'orca',
@@ -1654,7 +1664,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       workspaceId: w.id,
       terminalId: a.terminalId,
       sessionId: a.sessionId ?? null,
-      orcaSessionId: await orcaIdFor(a.sessionId),
+      orcaSessionId,
       branch: w.branch || undefined,
       timeline: [{ s: state, at, note: tr('note.openedOrca') }],
     }

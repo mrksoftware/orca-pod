@@ -12,6 +12,8 @@ const stateLabel = (s) => T('state.' + s)
 const AGENTS = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini', opencode: 'OpenCode', opencode2: 'OpenCode', copilot: 'Copilot', cursor: 'Cursor', grok: 'Grok', pi: 'Pi', kiro: 'Kiro', devin: 'Devin', droid: 'Droid' }
 const LANES = ['claude', 'codex']
 const REFRESH_MS = 4000
+/** Done cards shown full size; older ones are tiles. */
+const DONE_FULL = 3
 const LOG_MS = 2500
 
 const $ = (s, el = document) => el.querySelector(s)
@@ -321,6 +323,8 @@ function render(opts = {}) {
       let el = cards.get(id)
       if (!el) { el = makeCard(t); cards.set(id, el) }
       updateCard(el, t)
+      // Done: the latest few stay full size, older ones become small tiles, several per row.
+      el.classList.toggle('card--mini', key === 'done' && i >= DONE_FULL)
       if (listEl.children[i] !== el) listEl.insertBefore(el, listEl.children[i] || null)
     })
     const empty = $('[data-empty="' + key + '"]')
@@ -687,9 +691,18 @@ function apply(state, opts = {}) {
   if (state.language && state.language !== LANG) setLang(state.language)
   S.tasks = state.tasks
   S.hiddenLanes = state.hiddenLanes || []
+  if ('showComposer' in state) showComposer(state.showComposer === true)
   if (state.agents) for (const o of $('#aq-agent').options) o.hidden = o.disabled = !state.agents.includes(o.value)
   if (state.targets) { S.targets = state.targets; S.maxParallel = state.maxParallel; renderTargets(state) }
   render(opts)
+}
+
+/** The new-task box is a setting (off by default); the header shrinks with it. */
+function showComposer(on) {
+  const box = $('.composer')
+  if (box.hidden === !on) return
+  box.hidden = !on
+  measureHeader()
 }
 
 /** Fits the composer to its text (CSS caps it with max-height, then it scrolls). */
