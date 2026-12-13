@@ -18,11 +18,14 @@
       <span class="label">agent queue</span>
     </div>
     <div class="bar-r">
-      <span class="live"><span class="live-dot" aria-hidden="true"></span><span id="live-text">…</span></span>
-      <div class="lang" id="lang" role="radiogroup" data-i18n-aria="lang.title">
-        <button role="radio" data-lang="en" aria-checked="true">EN</button>
-        <button role="radio" data-lang="it" aria-checked="false">IT</button>
-        <button role="radio" data-lang="es" aria-checked="false">ES</button>
+      <span class="live"><span class="live-dot" aria-hidden="true"></span><span id="live-text">…</span><button class="live-wait" id="live-wait" hidden><i aria-hidden="true"></i><span></span></button></span>
+      <div class="lang" id="lang">
+        <button class="lang-btn" id="lang-btn" aria-haspopup="true" aria-expanded="false" data-i18n-title="lang.title"><span class="lang-cur"></span><svg class="ic ic--s" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button>
+        <div class="lang-menu" id="lang-menu" role="radiogroup" data-i18n-aria="lang.title" hidden>
+          <button role="radio" data-lang="en" aria-checked="true">English</button>
+          <button role="radio" data-lang="it" aria-checked="false">Italiano</button>
+          <button role="radio" data-lang="es" aria-checked="false">Español</button>
+        </div>
       </div>
     </div>
   </div>
@@ -56,6 +59,7 @@
         <span class="add-l" data-i18n="add">Add</span>
       </button>
     </div>
+    <div class="hint" id="aq-hint" hidden></div>
   </div>
   <div class="banner" id="banner" hidden></div>
 </header>
