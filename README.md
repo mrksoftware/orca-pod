@@ -33,7 +33,9 @@ fly between columns as the agents work.
   you want, when one finishes). See [Telegram](#telegram).
 - **Answer without leaving the board.** Ctrl+Click a card for its detail: the agent's question,
   a reply box (Enter sends, Shift+Enter for a new line), the timeline and the live terminal.
-  A plain click takes you to the agent in Orca.
+  A plain click takes you to the agent in Orca, and the card names the terminal it opened (its tab
+  and place among the workspace's terminals). Settings can swap the two: click for the detail,
+  Ctrl+Click for Orca.
 - **Done stays compact.** The three latest done tasks keep their full card; older ones become
   small tiles, several per row.
 - **Parallel limit** (none by default), set from the board's `−` / `+` or in Settings.
@@ -67,7 +69,8 @@ workspace (Orca only accepts mail from a terminal).
 ## Settings
 
 Settings → Plugins → Pod: language, default agent, agents in parallel (0 = no limit), whether to
-show agents opened in Orca, how many done tasks stay on the board, Telegram bot token and alerts.
+show agents opened in Orca, how many done tasks stay on the board, whether a click opens the detail,
+Telegram bot token and alerts.
 
 ## Telegram
 
