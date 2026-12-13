@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "pod",
   "name": "Pod",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "author": { "name": "mrksoftware", "url": "https://github.com/mrksoftware" },
   "repository": "https://github.com/mrksoftware/orca-pod",
   "homepage": "https://github.com/mrksoftware/orca-pod",
@@ -15,7 +15,7 @@
     { "path": "images/board-light.png", "alt": "The agent board in the light theme", "caption": "Each project, folder and bot has its own colour", "theme": "light" },
     { "path": "images/detail-dark.png", "alt": "A task's detail with the agent's question, timeline and terminal", "caption": "Ctrl+Click a card to answer the agent without leaving the board", "theme": "dark" }
   ],
-  "description": "Agent queue: dictate or type a task, Pod hands it to an agent (new worktree, folder or bot) and shows at a glance what is queued, running, waiting for you or done, and can tell you on Telegram when an agent needs you. English, Italian, Spanish.",
+  "description": "Agent queue: dictate or type a task, Pod hands it to an agent (new worktree, folder or bot) and shows at a glance what is queued, running, waiting for you or done, and tells you on Telegram when an agent needs you, so you can answer from your phone. English, Italian, Spanish.",
   "engines": {
     "orca": ">=1.4.259"
   },
@@ -71,6 +71,13 @@
         "default": "claude",
         "enum": ["claude", "codex"],
         "enumLabels": ["Claude", "Codex"]
+      },
+      {
+        "key": "showComposer",
+        "title": "Show the new-task box",
+        "description": "Show the box at the top of the board where you write or dictate a task for an agent. Off by default: turn it on to start agents from Pod.",
+        "type": "boolean",
+        "default": false
       },
       {
         "key": "maxParallel",

@@ -8,7 +8,8 @@ fly between columns as the agents work.
 
 ## What it does
 
-- **Queue tasks for agents.** Pick a target and an agent (Claude or Codex):
+- **Queue tasks for agents.** Turn on **Show the new-task box** in Settings (off by default),
+  then pick a target and an agent (Claude or Codex):
   - a **Git project**: Pod creates a fresh worktree `pod-<task>` and starts the agent there;
   - a **folder**: the agent starts in that folder's workspace;
   - a **bot**: the task goes to the bot's Home Chat as mail (`orca orchestration send --to bot:<name>`).
@@ -33,6 +34,8 @@ fly between columns as the agents work.
 - **Answer without leaving the board.** Ctrl+Click a card for its detail: the agent's question,
   a reply box (Enter sends, Shift+Enter for a new line), the timeline and the live terminal.
   A plain click takes you to the agent in Orca.
+- **Done stays compact.** The three latest done tasks keep their full card; older ones become
+  small tiles, several per row.
 - **Parallel limit** (none by default), set from the board's `−` / `+` or in Settings.
 - **English, Italian, Spanish**, switchable from the header.
 - A status bar item (`pod · 2 running · 1 waiting for you`); click it to jump to the first agent

@@ -94,6 +94,8 @@ export type PodState = {
   hiddenLanes: string[]
   /** Agents installed on this machine that the composer offers, or null when Orca did not say. */
   agents: string[] | null
+  /** The new-task box at the top of the board (Settings, off by default). */
+  showComposer: boolean
   /** A plain click on a card opens Pod's detail (Ctrl/Cmd+Click goes to Orca), not the other way round. */
   clickOpensDetail: boolean
 }
